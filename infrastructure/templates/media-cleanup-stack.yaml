@@ -183,7 +183,7 @@ Resources:
     Properties:
       Name: !Sub 'StreamMyCourse-MediaCleanupWorker-${Environment}-Schedule'
       Description: >-
-        Wake the media cleanup worker once a minute. The worker then checks the queue every 15 seconds.
+        Wake the media cleanup worker once a minute. The worker receives and returns without sleeping.
       ScheduleExpression: rate(1 minute)
       State: ENABLED
       Targets:

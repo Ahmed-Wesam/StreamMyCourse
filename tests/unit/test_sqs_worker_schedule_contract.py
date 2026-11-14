@@ -24,15 +24,16 @@ def test_github_deploy_role_can_manage_worker_schedules() -> None:
         assert "dsql:DbConnectAdmin" in text or "dsql:*" in text
 
 
-def test_workers_check_each_queue_every_15_seconds() -> None:
+def test_workers_receive_without_sleeping() -> None:
     for rel in (
         "infrastructure/lambda/transactional_mail/sqs_scheduled_poll.py",
         "infrastructure/lambda/billing_fulfillment/sqs_scheduled_poll.py",
         "infrastructure/lambda/media_cleanup/sqs_scheduled_poll.py",
     ):
         text = _read(rel)
-        assert "POLL_INTERVAL_SECONDS = 15" in text
-        assert "POLL_PASSES = 4" in text
+        assert "time.sleep" not in text
+        assert "POLL_INTERVAL" not in text
+        assert "MAX_DRAIN_BATCHES = 4" in text
 
 
 def test_transactional_mail_worker_timeout_covers_four_checks() -> None:

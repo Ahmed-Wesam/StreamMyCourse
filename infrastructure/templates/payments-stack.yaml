@@ -377,7 +377,7 @@ Resources:
     Properties:
       Name: !Sub 'StreamMyCourse-BillingFulfillment-${Environment}-Schedule'
       Description: >-
-        Wake the billing fulfillment worker once a minute. The worker then checks the queue every 15 seconds.
+        Wake the billing fulfillment worker once a minute. The worker receives and returns without sleeping.
       ScheduleExpression: rate(1 minute)
       State: ENABLED
       Targets:

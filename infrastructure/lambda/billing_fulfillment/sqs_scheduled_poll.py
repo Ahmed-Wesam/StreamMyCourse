@@ -1,13 +1,12 @@
-"""Poll SQS on an EventBridge schedule instead of always-on ESM long polls.
+"""Poll SQS when EventBridge wakes the worker.
 
-EventBridge cannot fire faster than once a minute. Each run checks the queue
-four times, 15 seconds apart, so a message waits at most about 15 seconds.
+EventBridge cannot fire faster than once a minute. Each wake receives once
+and returns. A short backlog is drained immediately, without sleeping.
 """
 
 from __future__ import annotations
 
 import os
-import time
 from typing import Any, Callable, Dict, List, Optional
 
 import boto3
@@ -25,8 +24,7 @@ def _sqs_client() -> Any:
 
 
 POLL_MAX_MESSAGES = 10
-POLL_INTERVAL_SECONDS = 15
-POLL_PASSES = 4
+MAX_DRAIN_BATCHES = 4
 
 
 def should_poll_queue(event: Dict[str, Any]) -> bool:
@@ -62,17 +60,13 @@ def poll_queue_records(queue_url: str) -> List[Dict[str, Any]]:
 def run_scheduled_polls(
     queue_url: str,
     handle_batch: Callable[[List[Dict[str, Any]]], List[Dict[str, str]]],
-    *,
-    sleeper: Callable[[float], None] = time.sleep,
 ) -> List[Dict[str, str]]:
-    """Receive and handle up to four batches, 15 seconds apart. Empty checks do not call handle_batch."""
+    """Receive and handle queued messages. Stop when the queue is empty."""
     failures: List[Dict[str, str]] = []
-    for index in range(POLL_PASSES):
-        if index:
-            sleeper(POLL_INTERVAL_SECONDS)
+    for _ in range(MAX_DRAIN_BATCHES):
         records = poll_queue_records(queue_url)
         if not records:
-            continue
+            break
         batch_failures = handle_batch(records)
         delete_processed_messages(
             queue_url=queue_url,

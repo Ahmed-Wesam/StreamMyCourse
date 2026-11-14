@@ -175,7 +175,7 @@ Resources:
     Properties:
       Name: !Sub 'StreamMyCourse-TransactionalMailWorker-${Environment}-Schedule'
       Description: >-
-        Wake the mail worker once a minute. The worker then checks the queue every 15 seconds.
+        Wake the mail worker once a minute. The worker receives and returns without sleeping.
       ScheduleExpression: rate(1 minute)
       State: ENABLED
       Targets:
