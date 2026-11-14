@@ -6,6 +6,11 @@
 
 ---
 
+## 2026-11-14 — Queue workers return immediately
+
+- Billing fulfillment, transactional mail, and media cleanup still wake once a minute. Each wake receives and returns. It no longer sleeps 15 seconds between checks, so an empty wake is a fraction of a second instead of about 45. A queued message waits up to about a minute.
+- The unused secret `streammycourse/paytabs/prod` is deleted. Billing uses HyperPay.
+
 ## 2026-11-14 — Dev gate: cleanup queue and missing checkout
 
 - Deploy [**43605825039**](https://github.com/Ahmed-Wesam/StreamMyCourse/actions/runs/43605825039) deployed dev, then the suite failed. Deletes of lessons that have files returned **503** `service_unavailable` because `MEDIA_CLEANUP_QUEUE_URL` was empty. Checkout returned API Gateway **403** (`missing equal-sign` in `Authorization`) because the billing routes are not on the dev API, and the helper only skipped **404**.
