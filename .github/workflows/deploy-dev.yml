@@ -358,10 +358,12 @@ jobs:
             --region "$STACK_REGION" \
             --query "Stacks[0].Outputs[?OutputKey=='HostedUIDomain'].OutputValue" \
             --output text)"
-          echo "api_url=$API_URL" >> "$GITHUB_OUTPUT"
-          echo "pool_id=$POOL_ID" >> "$GITHUB_OUTPUT"
-          echo "client_id=$CLIENT_ID" >> "$GITHUB_OUTPUT"
-          echo "domain=$DOMAIN" >> "$GITHUB_OUTPUT"
+          {
+            echo "api_url=$API_URL"
+            echo "pool_id=$POOL_ID"
+            echo "client_id=$CLIENT_ID"
+            echo "domain=$DOMAIN"
+          } >> "$GITHUB_OUTPUT"
           echo "api host: $(echo "$API_URL" | sed -E 's#https://([^/]+).*#\1#')"
 
       - name: Build student SPA (dev)

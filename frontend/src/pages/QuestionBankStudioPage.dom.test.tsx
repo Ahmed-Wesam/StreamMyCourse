@@ -293,8 +293,12 @@ describe('QuestionBankStudioPage', () => {
     expect(screen.getByRole('heading', { name: 'Chapter 1 quiz' })).toBeTruthy()
     expect(screen.queryByText('ID: qb1')).toBeNull()
 
-    fireEvent.change(screen.getByLabelText(/^Question bank name$/i), {
-      target: { value: 'Renamed bank' },
+    const nameInput = screen.getByLabelText(/^Question bank name$/i)
+    fireEvent.change(nameInput, { target: { value: 'Renamed bank' } })
+    // Wait for the controlled input to actually hold the new value before clicking;
+    // under parallel load React may not have committed the change when Save fires.
+    await waitFor(() => {
+      expect((nameInput as HTMLInputElement).value).toBe('Renamed bank')
     })
     fireEvent.click(screen.getByRole('button', { name: /^Save name$/i }))
 
