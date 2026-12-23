@@ -166,6 +166,20 @@ def describe_unverified_token(result_jwt: str) -> dict[str, Any]:
         if isinstance(details, dict):
             total = details.get("totalAmount")
             currency = details.get("currency")
+    # The real result JWT nests everything under `details`; surface its shape so the
+    # verifier can be written against the observed contract instead of an assumed one.
+    nested = payload.get("details")
+    nested_keys: list[str] = []
+    nested_scalars: dict[str, Any] = {}
+    if isinstance(nested, dict):
+        nested_keys = sorted(nested.keys())
+        for key in ("exp", "iat", "iss", "status", "outcome", "message", "id"):
+            if key in nested:
+                nested_scalars[key] = nested.get(key)
+        for key in ("orderInformation", "amountDetails", "transactionResult"):
+            value = nested.get(key)
+            if isinstance(value, dict):
+                nested_scalars[f"{key}.keys"] = sorted(value.keys())
     return {
         "alg": header.get("alg"),
         "iss": payload.get("iss"),
@@ -175,6 +189,8 @@ def describe_unverified_token(result_jwt: str) -> dict[str, Any]:
         "totalAmount": total,
         "currency": currency,
         "claim_keys": sorted(payload.keys()),
+        "details_keys": nested_keys,
+        "details_values": nested_scalars,
     }
 
 
