@@ -17,8 +17,8 @@ _run_dev_stage_python() {
   "$PYTHON" "$ROOT/scripts/dev_stage.py" "$@"
 }
 
-ENV="${1:?Usage: deploy-dev.sh dev <dsql|schema|auth|video|payments|api>}"
-SUB="${2:?Usage: deploy-dev.sh dev <dsql|schema|auth|video|payments|api>}"
+ENV="${1:?Usage: deploy-dev.sh dev <dsql|schema|auth|video|edge|payments|api>}"
+SUB="${2:?Usage: deploy-dev.sh dev <dsql|schema|auth|video|edge|payments|api>}"
 _refuse_dev "$ENV"
 
 REGION="${AWS_REGION:-eu-west-1}"
@@ -267,6 +267,8 @@ overrides = auth_parameter_overrides(
     cognito_domain_prefix="${domain_prefix}" or None,
     student_cognito_client_id="${student_id}",
     teacher_cognito_client_id="${teacher_id}",
+    student_callback_urls="${DEV_STUDENT_CALLBACK_URLS:-}",
+    teacher_callback_urls="${DEV_TEACHER_CALLBACK_URLS:-}",
 )
 for o in overrides:
     print(o)
@@ -303,6 +305,7 @@ overrides = api_parameter_overrides(
     media_cleanup_queue_url="${cleanup_url}",
     media_cleanup_queue_arn="${cleanup_arn}",
     billing_edge_lambda_arn="${billing_arn}",
+    dev_site_origins="${DEV_SITE_ORIGINS:-}",
 )
 for o in overrides:
     print(o)
@@ -479,8 +482,7 @@ api)
 payments)
   _dsql_dev_outputs
   _assert_dsql_differs_from_prod
-  _upload_catalog_bundles
-  CATALOG_LAMBDA_NAME="$(aws cloudformation describe-stacks \
+  _upload_catalog_bundles  CATALOG_LAMBDA_NAME="$(aws cloudformation describe-stacks \
     --stack-name "$API_STACK" \
     --region "$REGION" \
     --query "Stacks[0].Outputs[?OutputKey=='LambdaFunctionName'].OutputValue" \
@@ -502,6 +504,20 @@ payments)
   # Invoke via bash: the repo tracks several scripts without the exec bit (Windows
   # checkouts drop it), so direct execution is not reliable.
   bash "${ROOT}/scripts/deploy-payments.sh" dev "$REGION" "$ARTIFACT_BUCKET" "$SUFFIX"
+  ;;
+
+edge)
+  # Hosted dev SPA on its own subdomain (us-east-1, like prod edge hosting).
+  # Requires STUDENT_WEB_DOMAIN / TEACHER_WEB_DOMAIN / ROUTE53_HOSTED_ZONE_ID.
+  ROUTE53_HOSTED_ZONE_ID="${ROUTE53_HOSTED_ZONE_ID:-}"
+  STUDENT_WEB_DOMAIN="${STUDENT_WEB_DOMAIN:-}"
+  TEACHER_WEB_DOMAIN="${TEACHER_WEB_DOMAIN:-}"
+  if [[ -z "$ROUTE53_HOSTED_ZONE_ID" || -z "$STUDENT_WEB_DOMAIN" || -z "$TEACHER_WEB_DOMAIN" ]]; then
+    echo "Set ROUTE53_HOSTED_ZONE_ID, STUDENT_WEB_DOMAIN and TEACHER_WEB_DOMAIN for the dev edge deploy" >&2
+    exit 1
+  fi
+  export ROUTE53_HOSTED_ZONE_ID STUDENT_WEB_DOMAIN TEACHER_WEB_DOMAIN
+  bash "${ROOT}/scripts/deploy-edge.sh" dev
   ;;
 
 *)

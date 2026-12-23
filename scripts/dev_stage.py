@@ -14,6 +14,20 @@ _DEV_LOCALHOST_CORS = (
     "http://localhost:5173,http://127.0.0.1:5173,"
     "http://localhost:5174,http://127.0.0.1:5174"
 )
+
+
+def dev_cors_origins(extra_https_origins: str = "") -> str:
+    """Localhost origins plus any hosted dev subdomain origins.
+
+    ``npm run dev`` runs on localhost, while the hosted dev site lives on an
+    https subdomain; both must be allowed so either can call the dev API.
+    """
+    extra = [o.strip() for o in (extra_https_origins or "").split(",") if o.strip()]
+    parts = [_DEV_LOCALHOST_CORS]
+    parts.extend(extra)
+    return ",".join(p for p in parts if p)
+
+
 _DEV_GATEWAY_RESPONSE_ORIGIN = "http://localhost:5173"
 
 _MISSING_GOOGLE_SECRETS = (
@@ -82,6 +96,8 @@ def auth_parameter_overrides(
     cognito_domain_prefix: str | None = None,
     student_cognito_client_id: str = "",
     teacher_cognito_client_id: str = "",
+    student_callback_urls: str = "",
+    teacher_callback_urls: str = "",
 ) -> list[str]:
     """CloudFormation --parameter-overrides for StreamMyCourse-Auth-dev."""
     _dev_dsql_guard(dsql_endpoint, dsql_cluster_arn)
@@ -99,6 +115,14 @@ def auth_parameter_overrides(
         f"CognitoPreSignUpCodeS3Bucket={pre_signup_bucket}",
         f"CognitoPreSignUpCodeS3Key={pre_signup_key}",
     ]
+    # When the dev site is hosted on a subdomain, Cognito must accept its callback
+    # (in addition to localhost, which stays for `npm run dev`).
+    if student_callback_urls.strip():
+        overrides.append(f"StudentCallbackUrls={student_callback_urls}")
+        overrides.append(f"StudentLogoutUrls={student_callback_urls}")
+    if teacher_callback_urls.strip():
+        overrides.append(f"TeacherCallbackUrls={teacher_callback_urls}")
+        overrides.append(f"TeacherLogoutUrls={teacher_callback_urls}")
     if student_cognito_client_id.strip():
         overrides.append(f"StudentCognitoClientId={student_cognito_client_id}")
     if teacher_cognito_client_id.strip():
@@ -121,6 +145,7 @@ def api_parameter_overrides(
     media_cleanup_queue_url: str = "",
     media_cleanup_queue_arn: str = "",
     billing_edge_lambda_arn: str = "",
+    dev_site_origins: str = "",
 ) -> list[str]:
     """CloudFormation --parameter-overrides for StreamMyCourse-Api-dev."""
     _dev_dsql_guard(dsql_endpoint, dsql_cluster_arn)
@@ -133,7 +158,7 @@ def api_parameter_overrides(
         f"VideoBucketName={video_bucket_name}",
         f"DsqlEndpoint={dsql_endpoint}",
         f"DsqlClusterArn={dsql_cluster_arn}",
-        f"CorsAllowOrigin={_DEV_LOCALHOST_CORS}",
+        f"CorsAllowOrigin={dev_cors_origins(dev_site_origins)}",
         f"GatewayResponseAllowOrigin={_DEV_GATEWAY_RESPONSE_ORIGIN}",
         f"CognitoUserPoolArn={cognito_user_pool_arn}",
         f"CognitoClientId={cognito_client_id}",

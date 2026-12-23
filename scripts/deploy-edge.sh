@@ -7,11 +7,11 @@
 #   hold the same alternate domain names (otherwise CloudFront returns 409). Default true.
 set -euo pipefail
 
-ENV="${1:?usage: deploy-edge.sh <prod>}"
+ENV="${1:?usage: deploy-edge.sh <prod|dev>}"
 case "$ENV" in
-prod) ;;
+prod | dev) ;;
 *)
-  echo "Environment must be prod, got: $ENV" >&2
+  echo "Environment must be prod or dev, got: $ENV" >&2
   exit 1
   ;;
 esac
