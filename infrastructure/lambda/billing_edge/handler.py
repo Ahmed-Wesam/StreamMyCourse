@@ -370,7 +370,15 @@ def _handle_checkout(
             course_id=course_id,
             catalog_lambda_arn=catalog_arn,
         )
-    except CatalogInvokeError:
+    except CatalogInvokeError as exc:
+        # A catalog-side failure (e.g. a foreign-key violation because the user row is
+        # missing) is not "billing unconfigured"; log it so the real cause is visible.
+        logger.error(
+            "checkout_session_catalog_failed requestId=%s user_sub=%s reason=%s",
+            _request_id(event),
+            user_sub,
+            str(exc) or type(exc).__name__,
+        )
         return _error_response(503, "billing_unconfigured", "Billing is not configured", cors_origin=cors)
 
     block_reason = precheck.get("blockReason")
@@ -423,7 +431,16 @@ def _handle_checkout(
             customer_email=customer_email,
             billing=billing,
         )
-    except BillingUnconfiguredError:
+    except BillingUnconfiguredError as exc:
+        # Log the reason: without it every provider-side failure (bad credentials,
+        # acquirer 4xx, unreadable capture context) looks identical to a genuine
+        # misconfiguration, and the caller only ever sees 503 billing_unconfigured.
+        logger.error(
+            "checkout_session_unconfigured requestId=%s purchase_id=%s reason=%s",
+            _request_id(event),
+            purchase_id,
+            str(exc) or type(exc).__name__,
+        )
         _invoke_billing_checkout_rollback(
             user_sub=user_sub,
             product_type=product_type,
