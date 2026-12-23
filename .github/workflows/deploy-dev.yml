@@ -284,7 +284,7 @@ jobs:
               export BANK_ALETIHAD_SECRET_ARN
             fi
           fi
-          chmod +x scripts/deploy-dev.sh
+          chmod +x scripts/deploy-dev.sh scripts/deploy-payments.sh
           ./scripts/deploy-dev.sh dev payments
 
       # Re-deploy the API stage so it picks up the billing edge ARN the payments

@@ -499,7 +499,9 @@ payments)
   BILLING_SHOPPER_RESULT_URL="${BILLING_SHOPPER_RESULT_URL:-http://localhost:5173/billing/result}"
   export PAYMENT_PROVIDER="${PAYMENT_PROVIDER:-bank_al_etihad}"
   export BILLING_SHOPPER_RESULT_URL CATALOG_LAMBDA_ARN
-  "${ROOT}/scripts/deploy-payments.sh" dev "$REGION" "$ARTIFACT_BUCKET" "$SUFFIX"
+  # Invoke via bash: the repo tracks several scripts without the exec bit (Windows
+  # checkouts drop it), so direct execution is not reliable.
+  bash "${ROOT}/scripts/deploy-payments.sh" dev "$REGION" "$ARTIFACT_BUCKET" "$SUFFIX"
   ;;
 
 *)
