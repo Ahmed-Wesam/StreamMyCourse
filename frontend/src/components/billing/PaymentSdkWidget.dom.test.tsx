@@ -35,6 +35,17 @@ function stubAccept(up: Record<string, unknown>) {
   return { accept, unifiedPayments }
 }
 
+/**
+ * The bank's guide documents `Accept(...)` and `accept.unifiedPayments()` as awaitable.
+ * The real SDK returns promises; a synchronous stub hides that difference entirely.
+ */
+function stubAsyncAccept(up: Record<string, unknown>) {
+  const unifiedPayments = vi.fn(async () => up)
+  const accept = vi.fn(async () => ({ unifiedPayments }))
+  vi.stubGlobal('Accept', accept)
+  return { accept, unifiedPayments }
+}
+
 function renderWidget(overrides?: {
   onComplete?: (resultJwt: string) => void
   onError?: (message: string) => void
@@ -127,8 +138,38 @@ describe('PaymentSdkWidget', () => {
     expect(String(onError.mock.calls[0]?.[0]).length).toBeGreaterThan(0)
   })
 
-  it('removes the injected SDK script on unmount', () => {
-    const { unmount } = renderWidget()
+  it('works when the SDK returns promises from Accept and unifiedPayments', async () => {
+    // Regression: treating Accept/unifiedPayments as synchronous made `up.show` undefined,
+    // so the first click rendered nothing and reported no error.
+    const show = vi.fn<ShowMock>(async () => 'transient-token-async')
+    const complete = vi.fn(async (transientToken: string) => `result-jwt:${transientToken}`)
+    stubAsyncAccept({ show, complete })
+    const onComplete = vi.fn()
+    const onError = vi.fn()
+
+    renderWidget({ onComplete, onError })
+    await dispatchSdkLoad()
+
+    await waitFor(() => {
+      expect(onComplete).toHaveBeenCalledWith('result-jwt:transient-token-async')
+    })
+    expect(onError).not.toHaveBeenCalled()
+    expect(show).toHaveBeenCalledWith({ containers: { paymentSelection: '#payment-form' } })
+  })
+
+  it('reports an error when Accept resolves to something without unifiedPayments', async () => {
+    vi.stubGlobal('Accept', vi.fn(async () => ({})))
+    const onError = vi.fn()
+
+    renderWidget({ onError })
+    await dispatchSdkLoad()
+
+    await waitFor(() => {
+      expect(onError).toHaveBeenCalledTimes(1)
+    })
+  })
+
+  it('removes the injected SDK script on unmount', () => {    const { unmount } = renderWidget()
     const script = findInjectedScript()
     expect(script).toBeTruthy()
 

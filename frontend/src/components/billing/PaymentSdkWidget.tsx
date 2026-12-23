@@ -31,7 +31,15 @@ type UnifiedPayments = {
   complete?: (transientToken: string) => Promise<unknown> | unknown
 }
 
-type AcceptCheckout = (checkoutToken: string) => { unifiedPayments: () => UnifiedPayments }
+/**
+ * The bank's guide documents both `Accept(token)` and `accept.unifiedPayments()` as
+ * awaitable (`const accept = await Accept(...)`, `const up = await accept.unifiedPayments()`).
+ * Treating either as synchronous yields a promise whose `.show` is undefined, which is
+ * why the first click "did nothing": no form rendered and no error surfaced.
+ */
+type AcceptCheckout = (
+  checkoutToken: string,
+) => Promise<{ unifiedPayments: () => Promise<UnifiedPayments> | UnifiedPayments }> | { unifiedPayments: () => Promise<UnifiedPayments> | UnifiedPayments }
 
 declare global {
   interface Window {
@@ -67,12 +75,15 @@ export function PaymentSdkWidget({ sdkUrl, integrity, checkoutToken, onComplete,
 
     const runCheckout = async () => {
       try {
-        const accept = window.Accept
-        if (typeof accept !== 'function') {
+        const acceptFn = window.Accept
+        if (typeof acceptFn !== 'function') {
           fail(SDK_LOAD_ERROR_MESSAGE)
           return
         }
-        const up = accept(checkoutToken).unifiedPayments()
+        // Both calls are awaitable in the documented flow; awaiting is safe whether the
+        // SDK returns a promise or a plain object.
+        const accept = await acceptFn(checkoutToken)
+        const up = await accept.unifiedPayments()
         const transientToken = await up.show({ containers: { paymentSelection: `#${PAYMENT_CONTAINER_ID}` } })
         if (cancelled) return
         if (typeof up.complete !== 'function') {
