@@ -345,9 +345,25 @@ class BankAlEtihadAdapter:
     def _capture_url(self) -> str:
         return f"{self._base_url.rstrip('/')}/{self._capture_path.lstrip('/')}"
 
+    def _target_origins(self) -> list[str]:
+        """HTTPS-only origins for the capture context.
+
+        Payments+ rejects the whole request with HTTP 400
+        ``"Data not valid: Expect https protocol"`` if any entry is plain http,
+        and dev/CI origin lists legitimately contain ``http://localhost``. Filter
+        instead of failing: an https origin always exists in practice, and a
+        localhost entry is meaningless to the acquirer anyway.
+        """
+        return [o for o in self._allowed_origins if o.lower().startswith("https://")]
+
     def _request_body(self, product: CheckoutProduct) -> dict[str, Any]:
+        origins = self._target_origins()
+        if not origins:
+            raise BillingUnconfiguredError(
+                "no https origin is configured for the payment provider"
+            )
         return {
-            "targetOrigins": list(self._allowed_origins),
+            "targetOrigins": origins,
             "totalAmount": format_jod_major_units(product.amount_minor),
             "currency": (product.currency or _JOD_CURRENCY).strip().upper(),
             "withDecode": True,

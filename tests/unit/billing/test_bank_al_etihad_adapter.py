@@ -270,3 +270,40 @@ def test_complete_checkout_delegates_to_verification() -> None:
             expected_amount_minor=50_000,
             expected_currency="JOD",
         )
+
+
+def test_drops_non_https_origins_from_capture_context() -> None:
+    """Payments+ rejects the whole request when any origin is plain http.
+
+    The acquirer answers HTTP 400 "Data not valid: Expect https protocol", which
+    surfaced as a 503 billing_unconfigured on dev because the dev origin list
+    legitimately contains http://localhost. Only https origins may be sent.
+    """
+    from providers.port import CheckoutProduct
+
+    adapter = _adapter(
+        allowed_origins=(
+            "https://researchspectrum.org",
+            "http://localhost:5173",
+            "http://localhost:5174",
+            "https://teach.researchspectrum.org",
+        )
+    )
+    body = adapter._request_body(
+        CheckoutProduct(amount_minor=150_000, currency="JOD", description="bundle")
+    )
+    assert body["targetOrigins"] == [
+        "https://researchspectrum.org",
+        "https://teach.researchspectrum.org",
+    ]
+
+
+def test_rejects_when_no_https_origin_is_configured() -> None:
+    """With only local http origins there is nothing the acquirer will accept."""
+    from providers.port import BillingUnconfiguredError, CheckoutProduct
+
+    adapter = _adapter(allowed_origins=("http://localhost:5173",))
+    with pytest.raises(BillingUnconfiguredError):
+        adapter._request_body(
+            CheckoutProduct(amount_minor=150_000, currency="JOD", description="bundle")
+        )
