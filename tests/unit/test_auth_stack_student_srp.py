@@ -25,6 +25,11 @@ def test_teacher_client_remains_google_only_oauth() -> None:
     text = _auth_stack_text()
     teacher_block = text[text.index("TeacherUserPoolClient:") : text.index("CatalogUserPoolDomain:")]
     assert "ALLOW_USER_SRP_AUTH" not in teacher_block
+    # CI mints teacher tokens with AdminInitiateAuth, so this flow must stay enabled on
+    # BOTH clients. Dropping it (e.g. by rewriting the client out of band) breaks the
+    # integration-tests job with "Auth flow not enabled for this client".
+    assert "ALLOW_ADMIN_USER_PASSWORD_AUTH" in teacher_block
+    assert "ALLOW_REFRESH_TOKEN_AUTH" in teacher_block
     assert re.search(r"SupportedIdentityProviders:\s*\n\s+- Google\s*$", teacher_block, re.M)
 
 
