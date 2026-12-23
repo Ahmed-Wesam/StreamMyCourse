@@ -146,6 +146,36 @@ def _verify_signature(
         raise InvalidResultTokenError("result token signature is invalid") from exc
 
 
+def describe_unverified_token(result_jwt: str) -> dict[str, Any]:
+    """Return non-sensitive diagnostics from a result JWT **without** verifying it.
+
+    Used only for server-side logging when verification fails, so the real reason
+    (issuer mismatch, unexpected amount shape, status spelling) is diagnosable
+    without echoing the token or any secret. Never used to make a trust decision.
+    """
+    try:
+        _signing_input, header, payload, _sig = _split_jwt(result_jwt)
+    except InvalidResultTokenError as exc:
+        return {"unparseable": str(exc)}
+    amount_details = payload.get("orderInformation")
+    total = currency = None
+    if isinstance(amount_details, dict):
+        details = amount_details.get("amountDetails")
+        if isinstance(details, dict):
+            total = details.get("totalAmount")
+            currency = details.get("currency")
+    return {
+        "alg": header.get("alg"),
+        "iss": payload.get("iss"),
+        "exp": payload.get("exp"),
+        "status": payload.get("status"),
+        "id": payload.get("id"),
+        "totalAmount": total,
+        "currency": currency,
+        "claim_keys": sorted(payload.keys()),
+    }
+
+
 def _claim_int(payload: dict[str, Any], key: str) -> int:
     value = payload.get(key)
     if isinstance(value, bool) or not isinstance(value, (int, float)):

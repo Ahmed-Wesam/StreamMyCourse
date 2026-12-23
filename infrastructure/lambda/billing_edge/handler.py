@@ -23,7 +23,10 @@ from cors import pick_origin
 from domain.checkout_billing import parse_checkout_billing
 from domain.events import BillingDomainEvent
 from edge_config import BillingEdgeConfig, get_payment_provider, load_billing_edge_config
-from providers.bank_al_etihad_adapter import InvalidResultTokenError
+from providers.bank_al_etihad_adapter import (
+    InvalidResultTokenError,
+    describe_unverified_token,
+)
 from providers.port import (
     BillingUnconfiguredError,
     CheckoutCompletion,
@@ -715,13 +718,17 @@ def _handle_checkout_complete(
             expected_amount_minor=amount_minor,
             expected_currency=currency,
         )
-    except InvalidResultTokenError:
+    except InvalidResultTokenError as exc:
         # One message for every rejection: signature, expiry, issuer, amount, and
         # currency all look identical to the caller so the token leaks nothing.
+        # The server log keeps the specific reason plus the token's non-secret
+        # claims so a real decline can be diagnosed without echoing the token.
         logger.warning(
-            "checkout_complete_invalid_token requestId=%s purchase_id=%s",
+            "checkout_complete_invalid_token requestId=%s purchase_id=%s reason=%s claims=%s",
             _request_id(event),
             purchase_id,
+            str(exc) or type(exc).__name__,
+            describe_unverified_token(result_jwt),
         )
         return _error_response(
             400,
