@@ -301,7 +301,7 @@ jobs:
         if: success()
         run: |
           echo "## DSQL schema (prod)" >> "$GITHUB_STEP_SUMMARY"
-          echo "Applied \`0001_schema.sql\` via admin IAM; granted three prod Lambda roles." >> "$GITHUB_STEP_SUMMARY"
+          echo "Applied all DSQL migrations (0001-0006) via admin IAM; granted three prod Lambda roles." >> "$GITHUB_STEP_SUMMARY"
 
   deploy-backend-prod:
     name: Backend (prod) — Video + API
