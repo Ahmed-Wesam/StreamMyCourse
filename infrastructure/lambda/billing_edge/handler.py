@@ -392,21 +392,6 @@ def _handle_checkout(
             product_type,
         )
         return _manage_conflict_response("already_owned", cors_origin=cors)
-    if block_reason == "checkout_in_progress":
-        logger.info(
-            "checkout_session_blocked requestId=%s block_reason=checkout_in_progress product_type=%s",
-            _request_id(event),
-            product_type,
-        )
-        return _error_response(
-            409,
-            "checkout_in_progress",
-            (
-                "A checkout is already in progress. "
-                "Wait a moment or try again shortly."
-            ),
-            cors_origin=cors,
-        )
 
     parsed_product = _parse_checkout_product(
         precheck.get("product"),

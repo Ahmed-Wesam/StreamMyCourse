@@ -84,6 +84,23 @@ WHERE user_sub = %s AND environment = %s
 LIMIT 1
 """
 
+# A still-fresh pending row for the same product is REUSED rather than blocking the
+# shopper: a mistyped card, a failed 3DS challenge, or an abandoned form must not lock
+# checkout for the whole TTL. The caller re-issues a capture context against this row.
+_FRESH_PENDING_CHECKOUT_ID_SQL = """
+SELECT id::text FROM purchases
+WHERE user_sub = %s AND environment = %s
+  AND status = 'pending'
+  AND product_type = %s
+  AND (
+    (product_type = 'course' AND course_id = %s::uuid)
+    OR (product_type = 'bundle' AND course_id IS NULL)
+  )
+  AND updated_at > (NOW() AT TIME ZONE 'UTC') - (INTERVAL '1 minute' * %s)
+ORDER BY created_at DESC
+LIMIT 1
+"""
+
 _DELETE_STALE_PENDING_CHECKOUT_SQL = """
 DELETE FROM purchases
 WHERE user_sub = %s AND environment = %s
@@ -527,11 +544,11 @@ class PurchaseRdsRepository:
         ttl_minutes: int,
         provider: str = "bank_al_etihad",
     ) -> tuple[str, str | None]:
-        """Atomically supersede stale pending, block fresh pending, or insert pending row.
+        """Atomically supersede stale pending, reuse fresh pending, or insert pending row.
 
-        Returns ``(status, purchase_id)`` where *status* is ``checkout_in_progress``,
-        ``already_owned``, or ``reserved`` and *purchase_id* is set when a new pending
-        row was inserted.
+        Returns ``(status, purchase_id)`` where *status* is ``already_owned`` or
+        ``reserved`` and *purchase_id* is always set for ``reserved`` - either a newly
+        inserted row or an existing fresh pending row that should be reused.
         """
         normalized_sub = (user_sub or "").strip()
         if not normalized_sub:
@@ -557,7 +574,7 @@ class PurchaseRdsRepository:
                 ),
             )
             cur.execute(
-                _HAS_FRESH_PENDING_CHECKOUT_SQL,
+                _FRESH_PENDING_CHECKOUT_ID_SQL,
                 (
                     normalized_sub,
                     self._deployment_environment,
@@ -566,8 +583,12 @@ class PurchaseRdsRepository:
                     ttl_minutes,
                 ),
             )
-            if cur.fetchone() is not None:
-                return ("checkout_in_progress", None)
+            existing = cur.fetchone()
+            if existing is not None:
+                # Reuse: hand back the same pending row so the caller can issue a new
+                # capture context. Prevents the 409 wall after a declined card or an
+                # abandoned form, while keeping one pending row per user+product.
+                return ("reserved", str(existing[0]))
             cur.execute(
                 _HAS_PAID_BUNDLE_SQL,
                 (normalized_sub, self._deployment_environment),

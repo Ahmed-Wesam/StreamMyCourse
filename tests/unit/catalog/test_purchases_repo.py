@@ -173,9 +173,9 @@ class TestPurchaseCheckoutOwnership:
 
 
 class TestPurchaseReservePending:
-    def test_fresh_pending_returns_checkout_in_progress(self) -> None:
+    def test_fresh_pending_is_reused(self) -> None:
         repo, conn = _repo()
-        conn.cursor_obj.fetchone_results = [(1,)]  # fresh pending after user lock + stale delete
+        conn.cursor_obj.fetchone_results = [("pending-id-1",)]  # after user lock + stale delete
 
         outcome = repo.reserve_pending_checkout(
             "student-sub",
@@ -183,10 +183,10 @@ class TestPurchaseReservePending:
             course_id=COURSE_ID,
             amount_minor=50_000,
             currency="JOD",
-            ttl_minutes=30,
+            ttl_minutes=10,
         )
 
-        assert outcome == ("checkout_in_progress", None)
+        assert outcome == ("reserved", "pending-id-1")
         assert not any("INSERT" in sql.upper() for sql, _ in conn.cursor_obj.executions)
         first_sql = conn.cursor_obj.executions[0][0].lower()
         assert "for update" in first_sql and "users" in first_sql

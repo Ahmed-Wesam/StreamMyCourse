@@ -97,10 +97,15 @@ class TestReservePendingUserLock:
         assert "paid_check" in kinds
         assert conn.committed == 1
 
-    def test_fresh_pending_returns_checkout_in_progress_without_insert(self) -> None:
+    def test_fresh_pending_is_reused_instead_of_blocking(self) -> None:
+        """A still-fresh pending row is handed back so the shopper can retry at once.
+
+        Blocking with ``checkout_in_progress`` forced a 10-30 minute wait after a
+        declined card or an abandoned form, which is what users hit in practice.
+        """
         conn = FakeConn()
         repo = _repo(conn)
-        conn.cursor_obj.fetchone_results = [(1,)]
+        conn.cursor_obj.fetchone_results = [("existing-purchase-id",)]
 
         outcome = repo.reserve_pending_checkout(
             USER_SUB,
@@ -108,10 +113,10 @@ class TestReservePendingUserLock:
             course_id=None,
             amount_minor=150_000,
             currency="JOD",
-            ttl_minutes=30,
+            ttl_minutes=10,
         )
 
-        assert outcome == ("checkout_in_progress", None)
+        assert outcome == ("reserved", "existing-purchase-id")
         assert not any("insert" in _sql_compact(sql) for sql, _ in conn.cursor_obj.executions)
 
     def test_paid_bundle_returns_already_owned_without_insert(self) -> None:

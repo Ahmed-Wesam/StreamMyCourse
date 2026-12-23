@@ -7,13 +7,16 @@ from typing import Any, Dict, Optional
 from services.purchases.amounts import DEFAULT_PURCHASE_CURRENCY
 from services.purchases.repo import PurchaseRdsRepository
 
-BlockReason = Optional[str]  # None | already_owned | checkout_in_progress
+BlockReason = Optional[str]  # None | already_owned
 
-INCOMPLETE_CHECKOUT_TTL_MINUTES = 30
+# A pending row is reused while fresh, so this only bounds how long an abandoned
+# checkout lingers before it is superseded. Kept short: the shopper should never wait
+# out a timer to retry a mistyped card.
+INCOMPLETE_CHECKOUT_TTL_MINUTES = 10
 
 
 class PurchaseCheckoutService:
-    """Gate order: ownership block → reserve pending purchase with TTL."""
+    """Gate order: ownership block → reuse-or-reserve pending purchase with TTL."""
 
     def __init__(self, purchase_repo: PurchaseRdsRepository) -> None:
         self._repo = purchase_repo
@@ -58,8 +61,6 @@ class PurchaseCheckoutService:
             currency=str(product.get("currency") or DEFAULT_PURCHASE_CURRENCY),
             ttl_minutes=INCOMPLETE_CHECKOUT_TTL_MINUTES,
         )
-        if reservation_status == "checkout_in_progress":
-            return {"blockReason": "checkout_in_progress"}
         if reservation_status == "already_owned":
             return {"blockReason": "already_owned"}
         if purchase_id:

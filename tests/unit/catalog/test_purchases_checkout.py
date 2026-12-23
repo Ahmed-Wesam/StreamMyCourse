@@ -112,20 +112,22 @@ class TestPurchaseCheckoutPrecheck:
             },
         }
 
-    def test_checkout_in_progress_block(self) -> None:
+    def test_fresh_pending_is_reused_not_blocked(self) -> None:
+        """A fresh pending row is reused so a retry never waits out the TTL."""
         svc, _repo, conn = _service()
         conn.cursor_obj.fetchone_results = [
             None,
             None,
             (50_000,),
-            (1,),  # fresh pending
+            ("pending-id-1",),  # fresh pending -> reuse
         ]
 
         result = svc.run_purchase_checkout_precheck(
             "student-sub", product_type="course", course_id=COURSE_ID
         )
 
-        assert result == {"blockReason": "checkout_in_progress"}
+        assert result.get("blockReason") is None
+        assert result["product"]["purchase_id"] == "pending-id-1"
 
     def test_already_owned_from_reservation_authority(self) -> None:
         """Fast path may miss a concurrent paid row; the locked txn is authoritative."""
