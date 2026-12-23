@@ -37,7 +37,9 @@ from providers.bank_al_etihad_adapter import (
     verify_result_jwt,
 )
 
-_ISSUER = "CyberSource"
+_ISSUER = "Flex API"
+# The live capture context from Bank al Etihad stamps iss="Flex API"; "CyberSource" is
+# kept as an accepted alias. Both are covered below.
 # Fixed clock: every test passes ``now=`` so nothing depends on the wall clock.
 _NOW = 1_797_000_000
 _EXP = _NOW + 300
@@ -314,3 +316,25 @@ def test_rejects_alg_none_token() -> None:
     # Act / Assert
     with pytest.raises(InvalidResultTokenError):
         _verify(f"{header}.{payload}.", jwk)
+
+
+def test_accepts_both_documented_issuers() -> None:
+    """Bank al Etihad stamps iss="Flex API"; "CyberSource" is an accepted alias.
+
+    A real card payment cleared 3DS but was rejected because the verifier required
+    exactly "CyberSource", which the live tokens never carry.
+    """
+    key = _private_key("issuer-alias")
+    jwk = _public_jwk(key, kid="k1")
+    for issuer in ("Flex API", "CyberSource"):
+        token = _sign_jwt(key, _claims(issuer=issuer), kid="k1")
+        completion = _verify(token, jwk)
+        assert completion.status == "paid"
+
+
+def test_rejects_an_unknown_issuer() -> None:
+    key = _private_key("issuer-unknown")
+    jwk = _public_jwk(key, kid="k1")
+    token = _sign_jwt(key, _claims(issuer="Some Other Issuer"), kid="k1")
+    with pytest.raises(InvalidResultTokenError):
+        _verify(token, jwk)

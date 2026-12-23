@@ -46,8 +46,10 @@ __all__ = [
     "verify_result_jwt",
 ]
 
-# CyberSource stamps result tokens with its own issuer string.
-_EXPECTED_ISSUER = "CyberSource"
+# CyberSource stamps its Flex/Unified Checkout tokens with issuer "Flex API" (observed
+# on the live capture context). "CyberSource" is kept as an accepted alias so a future
+# issuer rename on either side does not silently reject real payments.
+_EXPECTED_ISSUERS = frozenset({"Flex API", "CyberSource"})
 _REQUIRED_ALG = "RS256"
 _PAID_STATUS = "AUTHORIZED"
 
@@ -189,7 +191,8 @@ def _check_expiry(payload: dict[str, Any], *, now: int) -> None:
 
 
 def _check_issuer(payload: dict[str, Any]) -> None:
-    if payload.get("iss") != _EXPECTED_ISSUER:
+    issuer = payload.get("iss")
+    if not isinstance(issuer, str) or issuer.strip() not in _EXPECTED_ISSUERS:
         raise InvalidResultTokenError("result token issuer is not trusted")
 
 
