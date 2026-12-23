@@ -482,7 +482,8 @@ api)
 payments)
   _dsql_dev_outputs
   _assert_dsql_differs_from_prod
-  _upload_catalog_bundles  CATALOG_LAMBDA_NAME="$(aws cloudformation describe-stacks \
+  _upload_catalog_bundles
+  CATALOG_LAMBDA_NAME="$(aws cloudformation describe-stacks \
     --stack-name "$API_STACK" \
     --region "$REGION" \
     --query "Stacks[0].Outputs[?OutputKey=='LambdaFunctionName'].OutputValue" \
