@@ -10,5 +10,8 @@ boto3>=1.34,<2
 httpx>=0.27
 # cognito_custom_email_sender/decrypt.py (test_cognito_custom_email_sender.py loads the module)
 aws-encryption-sdk>=4.0,<5
+# aws-encryption-sdk imports six at runtime (internal/str_ops.py) but does not declare it;
+# without this pin the custom-email-sender tests fail with ModuleNotFoundError in CI.
+six>=1.16
 # Result-JWT (RS256) verification tests; pin aligned with billing_edge/requirements.txt
 cryptography>=49.0.0,<51
