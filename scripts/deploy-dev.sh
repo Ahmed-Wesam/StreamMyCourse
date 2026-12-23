@@ -242,6 +242,18 @@ _package_cognito_pre_signup() {
   printf '%s %s\n' "$ARTIFACT_BUCKET" "$key"
 }
 
+_dev_billing_cors() {
+  # Billing edge CORS: localhost for `npm run dev` plus any hosted dev subdomain.
+  local base="http://localhost:5173,http://127.0.0.1:5173,http://localhost:5174,http://127.0.0.1:5174"
+  local extra
+  extra="$(printf '%s' "${DEV_SITE_ORIGINS:-}" | tr -d ' ')"
+  if [[ -n "$extra" ]]; then
+    printf '%s,%s' "$base" "$extra"
+  else
+    printf '%s' "$base"
+  fi
+}
+
 _auth_overrides_to_args() {
   local sync_bucket="$1"
   local sync_key="$2"
@@ -502,6 +514,11 @@ payments)
   BILLING_SHOPPER_RESULT_URL="${BILLING_SHOPPER_RESULT_URL:-http://localhost:5173/billing/result}"
   export PAYMENT_PROVIDER="${PAYMENT_PROVIDER:-bank_al_etihad}"
   export BILLING_SHOPPER_RESULT_URL CATALOG_LAMBDA_ARN
+  # The billing edge has its own CORS list (separate from the API stack). Include the
+  # hosted dev subdomain so the browser can call /billing/* from the dev site.
+  if [[ -n "${DEV_SITE_ORIGINS:-}" ]]; then
+    export CORS="${CORS:-$(_dev_billing_cors)}"
+  fi
   # Invoke via bash: the repo tracks several scripts without the exec bit (Windows
   # checkouts drop it), so direct execution is not reliable.
   bash "${ROOT}/scripts/deploy-payments.sh" dev "$REGION" "$ARTIFACT_BUCKET" "$SUFFIX"

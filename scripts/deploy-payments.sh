@@ -43,7 +43,13 @@ fi
 
 CATALOG_LAMBDA_ARN="${CATALOG_LAMBDA_ARN:-}"
 BILLING_SHOPPER_RESULT_URL="${BILLING_SHOPPER_RESULT_URL:-}"
-CORS="${CORS:-https://researchspectrum.org,https://teach.researchspectrum.org,http://localhost:5173,http://localhost:5174}"
+# CORS default is per-environment: dev must never advertise the prod apex, or the
+# browser rejects the billing calls the hosted dev SPA makes.
+case "$ENV" in
+prod) CORS_DEFAULT="https://researchspectrum.org,https://teach.researchspectrum.org,http://localhost:5173,http://localhost:5174" ;;
+dev) CORS_DEFAULT="http://localhost:5173,http://127.0.0.1:5173,http://localhost:5174,http://127.0.0.1:5174" ;;
+esac
+CORS="${CORS:-$CORS_DEFAULT}"
 
 _resolve_billing_shopper_result_url() {
   if [[ -n "${BILLING_SHOPPER_RESULT_URL}" ]]; then

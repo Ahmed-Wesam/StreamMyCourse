@@ -276,6 +276,8 @@ jobs:
           BANK_ALETIHAD_CAPTURE_PATH: ${{ secrets.BANK_ALETIHAD_CAPTURE_PATH }}
           BANK_ALETIHAD_SECRET_ARN: ${{ steps.bank_al_etihad_secret_dev.outputs.arn }}
           PAYMENT_PROVIDER: ${{ vars.PAYMENT_PROVIDER }}
+          # The billing edge has its own CORS list; include the hosted dev subdomain.
+          DEV_SITE_ORIGINS: ${{ vars.DEV_SITE_ORIGINS }}
         run: |
           set -euo pipefail
           if [[ -z "${BANK_ALETIHAD_SECRET_ARN:-}" ]]; then
