@@ -350,7 +350,8 @@ schema)
   "$PYTHON" "${ROOT}/scripts/apply-dsql-schema.py" \
     --host "$DSQL_ENDPOINT" \
     --iam-role-arn "arn:aws:iam::${ACCOUNT}:role/StreamMyCourse-CatalogLambdaRole-dev" \
-    --iam-role-arn "arn:aws:iam::${ACCOUNT}:role/StreamMyCourse-Auth-dev-UserProfileSyncLambdaRole"
+    --iam-role-arn "arn:aws:iam::${ACCOUNT}:role/StreamMyCourse-Auth-dev-UserProfileSyncLambdaRole" \
+    --iam-role-arn "arn:aws:iam::${ACCOUNT}:role/StreamMyCourse-BillingFulfillmentRole-dev"
   ;;
 
 auth)
