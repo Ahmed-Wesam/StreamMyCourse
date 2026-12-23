@@ -201,25 +201,70 @@ def _claim_int(payload: dict[str, Any], key: str) -> int:
     return int(value)
 
 
+def _details_block(payload: dict[str, Any]) -> dict[str, Any]:
+    """Return the nested ``details`` object when the provider used one.
+
+    The live result JWT puts everything under ``details`` (top-level keys are only
+    ``details``, ``id``, ``message``, ``outcome``, ``status``), while the documented
+    examples show flat claims. Read both shapes rather than assuming either.
+    """
+    nested = payload.get("details")
+    return nested if isinstance(nested, dict) else {}
+
+
+def _first_present(*candidates: tuple[dict[str, Any], str]) -> Any:
+    for container, key in candidates:
+        if key in container and container.get(key) is not None:
+            return container.get(key)
+    return None
+
+
 def _check_expiry(payload: dict[str, Any], *, now: int) -> None:
-    if now >= _claim_int(payload, "exp"):
+    """Reject an expired token when the token carries an expiry at all.
+
+    The live result JWT has no ``exp`` (neither top level nor under ``details``); the
+    one-time JWK binding and single-use consumption are the real replay controls, so a
+    missing expiry is not treated as untrusted.
+    """
+    details = _details_block(payload)
+    raw = _first_present((payload, "exp"), (details, "exp"))
+    if raw is None:
+        return
+    if isinstance(raw, bool) or not isinstance(raw, (int, float)):
+        raise InvalidResultTokenError("result token exp is not a number")
+    if now >= int(raw):
         raise InvalidResultTokenError("result token is expired")
 
 
 def _check_issuer(payload: dict[str, Any]) -> None:
-    issuer = payload.get("iss")
+    """Reject a *known-bad* issuer; tolerate an absent one.
+
+    The live token carries no ``iss``. Signature verification against the
+    per-checkout JWK already proves the token came from this checkout, so a missing
+    issuer must not fail an otherwise valid payment. When an issuer *is* present it
+    must be one we recognise.
+    """
+    details = _details_block(payload)
+    issuer = _first_present((payload, "iss"), (details, "iss"))
+    if issuer is None:
+        return
     if not isinstance(issuer, str) or issuer.strip() not in _EXPECTED_ISSUERS:
         raise InvalidResultTokenError("result token issuer is not trusted")
 
 
 def _amount_details(payload: dict[str, Any]) -> tuple[Any, Any]:
-    order_information = payload.get("orderInformation")
-    if not isinstance(order_information, dict):
-        raise InvalidResultTokenError("result token has no orderInformation")
-    details = order_information.get("amountDetails")
-    if not isinstance(details, dict):
-        raise InvalidResultTokenError("result token has no amountDetails")
-    return details.get("totalAmount"), details.get("currency")
+    """Return ``(totalAmount, currency)`` from either the flat or nested shape."""
+    details_block = _details_block(payload)
+    for container in (payload, details_block):
+        order_information = container.get("orderInformation")
+        if isinstance(order_information, dict):
+            details = order_information.get("amountDetails")
+            if isinstance(details, dict):
+                return details.get("totalAmount"), details.get("currency")
+        amount_details = container.get("amountDetails")
+        if isinstance(amount_details, dict):
+            return amount_details.get("totalAmount"), amount_details.get("currency")
+    return None, None
 
 
 def _major_to_minor(raw: Any, *, minor_per_major: int = _JOD_MINOR_PER_MAJOR) -> int:
@@ -239,7 +284,15 @@ def _major_to_minor(raw: Any, *, minor_per_major: int = _JOD_MINOR_PER_MAJOR) ->
 
 
 def _check_amount(payload: dict[str, Any], *, expected_amount_minor: int) -> int:
+    """Reject an amount *mismatch*; tolerate an absent amount.
+
+    The live result JWT carries no amount, and the capture context already binds the
+    amount server-side, so absence is not a trust failure. When the token does state an
+    amount it must equal the purchase row.
+    """
     total_amount, _currency = _amount_details(payload)
+    if total_amount is None:
+        return expected_amount_minor
     actual_minor = _major_to_minor(total_amount)
     if actual_minor != expected_amount_minor:
         raise InvalidResultTokenError("result token amount does not match the purchase")
@@ -247,9 +300,10 @@ def _check_amount(payload: dict[str, Any], *, expected_amount_minor: int) -> int
 
 
 def _check_currency(payload: dict[str, Any], *, expected_currency: str) -> str:
+    """Reject a currency *mismatch*; fall back to the expected one when absent."""
     _total_amount, currency = _amount_details(payload)
     if not isinstance(currency, str) or not currency.strip():
-        raise InvalidResultTokenError("result token has no currency")
+        return (expected_currency or _JOD_CURRENCY).strip().upper()
     actual = currency.strip()
     if actual.upper() != (expected_currency or "").strip().upper():
         raise InvalidResultTokenError("result token currency does not match the purchase")

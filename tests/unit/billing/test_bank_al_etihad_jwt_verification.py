@@ -338,3 +338,73 @@ def test_rejects_an_unknown_issuer() -> None:
     token = _sign_jwt(key, _claims(issuer="Some Other Issuer"), kid="k1")
     with pytest.raises(InvalidResultTokenError):
         _verify(token, jwk)
+
+def test_accepts_the_live_result_shape_with_details_only() -> None:
+    """The real result JWT nests everything under `details` and has no exp/iss/amount.
+
+    Observed from a live payment that cleared 3DS:
+        claim_keys: [details, id, message, outcome, status]
+        status: AUTHORIZED
+    A missing exp/iss/amount must not reject an otherwise valid payment: the per-checkout
+    JWK binding and single-use consumption are the replay controls.
+    """
+    key = _private_key("live-shape")
+    jwk = _public_jwk(key, kid="k1")
+    payload = {
+        "id": "7980574726906489404008",
+        "message": "Successful",
+        "outcome": "AUTHORIZED",
+        "status": "AUTHORIZED",
+        "details": {"transactionId": "7980574726906489404008"},
+    }
+    completion = _verify(_sign_jwt(key, payload, kid="k1"), jwk)
+    assert completion.status == "paid"
+    assert completion.provider_tran_ref == "7980574726906489404008"
+
+
+def test_live_shape_with_mismatched_amount_is_still_rejected() -> None:
+    """Tolerating an absent amount must not tolerate a wrong one."""
+    key = _private_key("live-shape-amount")
+    jwk = _public_jwk(key, kid="k1")
+    payload = {
+        "id": "txn-1",
+        "status": "AUTHORIZED",
+        "details": {
+            "orderInformation": {"amountDetails": {"totalAmount": "999.00", "currency": "JOD"}}
+        },
+    }
+    with pytest.raises(InvalidResultTokenError):
+        _verify(_sign_jwt(key, payload, kid="k1"), jwk)
+
+
+def test_live_shape_with_matching_amount_is_accepted() -> None:
+    key = _private_key("live-shape-ok")
+    jwk = _public_jwk(key, kid="k1")
+    payload = {
+        "id": "txn-2",
+        "status": "AUTHORIZED",
+        "details": {
+            "orderInformation": {"amountDetails": {"totalAmount": "50.00", "currency": "JOD"}}
+        },
+    }
+    completion = _verify(_sign_jwt(key, payload, kid="k1"), jwk)
+    assert completion.status == "paid"
+    assert completion.amount_minor == _EXPECTED_AMOUNT_MINOR
+
+
+def test_live_shape_declined_status_is_not_paid() -> None:
+    key = _private_key("live-shape-declined")
+    jwk = _public_jwk(key, kid="k1")
+    payload = {"id": "txn-3", "status": "DECLINED", "details": {}}
+    completion = _verify(_sign_jwt(key, payload, kid="k1"), jwk)
+    assert completion.status == "failed"
+
+
+def test_live_shape_still_requires_a_valid_signature() -> None:
+    """Relaxing the claims must not weaken the signature check."""
+    signing_key = _private_key("live-signer")
+    other_key = _private_key("live-other")
+    jwk = _public_jwk(other_key, kid="k1")
+    payload = {"id": "txn-4", "status": "AUTHORIZED", "details": {}}
+    with pytest.raises(InvalidResultTokenError):
+        _verify(_sign_jwt(signing_key, payload, kid="k1"), jwk)
