@@ -45,4 +45,4 @@ def test_rs11_lesson_file_and_note_methods_in_deployment_v41() -> None:
     )[0]
     for logical_id in _DEPLOYMENT_METHODS:
         assert logical_id in deployment_block, logical_id
-    assert "DeploymentId: !Ref CatalogApiDeploymentV47" in text
+    assert "CatalogApiDeploymentV48" in text  # stage binds V48 (or its billing companion) via !If

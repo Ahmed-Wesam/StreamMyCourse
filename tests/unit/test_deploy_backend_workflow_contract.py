@@ -227,29 +227,58 @@ def test_deploy_backend_sh_passes_billing_teacher_sub_to_api_stack() -> None:
     assert '"BillingTeacherSub=${BILLING_TEACHER_SUB:-}"' in text
 
 
-def test_api_stack_exposes_billing_and_hyperpay_webhook_routes() -> None:
+def test_api_stack_exposes_billing_and_checkout_complete_routes() -> None:
     text = (_repo_root() / "infrastructure" / "templates" / "api-stack.yaml").read_text(
         encoding="utf-8"
     )
     assert "BillingEdgeLambdaArn:" in text
     assert "PathPart: checkout-session" in text
     assert "PathPart: checkout-status" in text
-    assert "PathPart: hyperpay" in text
-    assert "/webhooks/payments/hyperpay" in text
+    assert "PathPart: checkout-complete" in text
     assert "BillingCheckoutSessionPostMethod:" in text
     assert "BillingCheckoutStatusPostMethod:" in text
-    assert "WebhooksHyperpayPostMethod:" in text
+    assert "BillingCheckoutCompletePostMethod:" in text
+    assert "BillingCheckoutCompleteOptionsMethod:" in text
     assert "AuthorizationType: NONE" in text
     assert "${BillingEdgeLambdaArn}/invocations" in text
+    # The HyperPay webhook route is retired with the Bank al Etihad migration.
+    assert "PathPart: hyperpay" not in text
+    assert "/webhooks/payments/hyperpay" not in text
+    assert "WebhooksHyperpayPostMethod:" not in text
 
 
-def test_deploy_workflow_prod_provisions_hyperpay_secret() -> None:
+def test_deploy_workflow_prod_provisions_bank_al_etihad_secret() -> None:
     text = _workflow_text()
     block = _job_block(text, "deploy-backend-prod", "\n  integration-http-tests:")
-    assert "Ensure HyperPay secret (prod)" in block
-    assert "ensure-hyperpay-secret.sh" in block
-    assert "HYPERPAY_ACCESS_TOKEN" in block
-    assert "HYPERPAY_SECRET_ARN" in block
-    assert "streammycourse/hyperpay/prod" in block
+    assert "Ensure Bank al Etihad secret (prod)" in block
+    assert "ensure-bank-al-etihad-secret.sh" in block
+    assert "BANK_ALETIHAD_AUTH_TOKEN" in block
+    assert "BANK_ALETIHAD_SECRET_ARN" in block
+    assert "streammycourse/bank-al-etihad/prod" in block
     assert "BILLING_TEACHER_SUB: ${{ vars.BILLING_TEACHER_SUB }}" in block
     assert "PAYMENT_PROVIDER: ${{ vars.PAYMENT_PROVIDER }}" in block
+    assert "hyperpay" not in block.lower()
+
+
+def test_deploy_workflow_has_no_hyperpay_references() -> None:
+    """Bank al Etihad replaced HyperPay: no step, secret, or secret-name may survive."""
+    text = _workflow_text()
+    assert "HYPERPAY_" not in text
+    assert "hyperpay" not in text.lower()
+    assert "BANK_ALETIHAD_" in text
+
+
+def test_deploy_payments_sh_passes_bank_al_etihad_parameters_only() -> None:
+    """deploy-payments.sh must match payments-stack.yaml (no deleted Hyperpay* params)."""
+    text = (_repo_root() / "scripts" / "deploy-payments.sh").read_text(encoding="utf-8")
+    assert "Hyperpay" not in text
+    assert "HYPERPAY_" not in text
+    for parameter in (
+        "BankAlEtihadSecretArn=",
+        "BankAlEtihadAuthToken=",
+        "BankAlEtihadBaseUrl=",
+        "BankAlEtihadCapturePath=",
+    ):
+        assert parameter in text, f"missing parameter override {parameter!r}"
+    assert 'PAYMENT_PROVIDER="${PAYMENT_PROVIDER:-bank_al_etihad}"' in text
+    assert "bank_al_etihad | mock" in text

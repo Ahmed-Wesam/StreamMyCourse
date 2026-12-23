@@ -1,8 +1,8 @@
-"""Billing edge Lambda — HyperPay checkout session/status + encrypted webhooks."""
+"""Billing edge Lambda — checkout session, checkout status, and checkout completion."""
 
 from __future__ import annotations
 
-import _vendor_bootstrap  # noqa: F401  # must precede cryptography (vendored in Lambda)
+import _vendor_bootstrap  # noqa: F401  # prepends Lambda vendored wheels to sys.path
 
 import base64
 import hashlib
@@ -10,34 +10,41 @@ import json
 import logging
 from typing import Any, Dict
 
-from cors import pick_origin
-from domain.checkout_billing import parse_checkout_billing
-from domain.metadata import (
-    EnvironmentMismatchError,
-    InvalidCartMetadataError,
-)
 from catalog_invoke import (
     CatalogInvokeError,
     invoke_billing_checkout,
     invoke_billing_checkout_rollback,
     invoke_billing_checkout_status,
+    invoke_checkout_binding_consume,
+    invoke_checkout_binding_load,
+    invoke_checkout_binding_persist,
 )
+from cors import pick_origin
+from domain.checkout_billing import parse_checkout_billing
+from domain.events import BillingDomainEvent
 from edge_config import BillingEdgeConfig, get_payment_provider, load_billing_edge_config
-from providers.hyperpay_adapter import (
+from providers.bank_al_etihad_adapter import InvalidResultTokenError
+from providers.port import (
     BillingUnconfiguredError,
-    extract_hyperpay_webhook_ciphertext_hex,
+    CheckoutCompletion,
+    CheckoutProduct,
+    PaymentProviderPort,
 )
-from providers.port import CheckoutProduct, PaymentProviderPort
 from queue_shim import EnqueueError, enqueue_domain_events
 
 logger = logging.getLogger(__name__)
 
 _load_config = load_billing_edge_config
 _get_payment_provider = get_payment_provider
-_enqueue_domain_events = enqueue_domain_events
 _invoke_billing_checkout = invoke_billing_checkout
 _invoke_billing_checkout_rollback = invoke_billing_checkout_rollback
 _invoke_billing_checkout_status = invoke_billing_checkout_status
+_invoke_checkout_binding_persist = invoke_checkout_binding_persist
+_invoke_checkout_binding_load = invoke_checkout_binding_load
+_invoke_checkout_binding_consume = invoke_checkout_binding_consume
+_enqueue_domain_events = enqueue_domain_events
+
+_PROVIDER_NAME = "bank_al_etihad"
 
 _MANAGE_CONFLICT_MESSAGES: Dict[str, str] = {
     "already_owned": "You already own this course or bundle",
@@ -45,9 +52,21 @@ _MANAGE_CONFLICT_MESSAGES: Dict[str, str] = {
     "amount_mismatch": "Payment amount does not match the pending purchase",
 }
 
-_BILLING_MANAGE_POST_PATHS = frozenset({"/billing/checkout-session", "/billing/checkout-status"})
+_BILLING_MANAGE_POST_PATHS = frozenset(
+    {
+        "/billing/checkout-session",
+        "/billing/checkout-status",
+        "/billing/checkout-complete",
+    }
+)
 
-_BILLING_MANAGE_OPTIONS_PATHS = frozenset({"/billing/checkout-session", "/billing/checkout-status"})
+_BILLING_MANAGE_OPTIONS_PATHS = frozenset(
+    {
+        "/billing/checkout-session",
+        "/billing/checkout-status",
+        "/billing/checkout-complete",
+    }
+)
 
 _CSP_API = "default-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'"
 
@@ -216,16 +235,6 @@ def _checkout_id_prefix(checkout_id: str) -> str:
     if len(normalized) <= 16:
         return normalized
     return f"{normalized[:16]}…"
-
-
-def _webhook_secret_hex(cfg: BillingEdgeConfig) -> str:
-    from edge_config import resolve_hyperpay_credentials
-
-    creds = resolve_hyperpay_credentials(cfg)
-    if creds is None:
-        return (cfg.hyperpay_webhook_secret or "").strip()
-    _access, _entity, webhook_secret, _host = creds
-    return (webhook_secret or cfg.hyperpay_webhook_secret or "").strip()
 
 
 def _parse_checkout_product(
@@ -431,6 +440,48 @@ def _handle_checkout(
         )
         return _error_response(501, "not_implemented", "Checkout is not implemented yet", cors_origin=cors)
 
+    # Without the per-checkout JWK a later result token could never be verified,
+    # so a session that carries no key is unusable: roll the reservation back
+    # instead of handing the student a checkout we cannot complete.
+    if not session.checkout_jwk:
+        logger.error(
+            "checkout_session_missing_jwk requestId=%s purchase_id=%s checkout_id_prefix=%s",
+            _request_id(event),
+            purchase_id,
+            _checkout_id_prefix(session.checkout_id),
+        )
+        _invoke_billing_checkout_rollback(
+            user_sub=user_sub,
+            product_type=product_type,
+            course_id=course_id,
+            catalog_lambda_arn=catalog_arn,
+        )
+        return _error_response(503, "billing_unconfigured", "Billing is not configured", cors_origin=cors)
+
+    try:
+        _invoke_checkout_binding_persist(
+            user_sub=user_sub,
+            purchase_id=purchase_id,
+            checkout_jwk=session.checkout_jwk,
+            catalog_lambda_arn=catalog_arn,
+        )
+    except CatalogInvokeError:
+        # ``persist`` raises ValueError catalog-side when the purchase is not the
+        # caller's; treat any failure as "do not proceed" and release the row.
+        logger.error(
+            "checkout_binding_persist_failed requestId=%s purchase_id=%s checkout_id_prefix=%s",
+            _request_id(event),
+            purchase_id,
+            _checkout_id_prefix(session.checkout_id),
+        )
+        _invoke_billing_checkout_rollback(
+            user_sub=user_sub,
+            product_type=product_type,
+            course_id=course_id,
+            catalog_lambda_arn=catalog_arn,
+        )
+        return _error_response(503, "billing_unconfigured", "Billing is not configured", cors_origin=cors)
+
     logger.info(
         "checkout_session_created requestId=%s purchase_id=%s checkout_id_prefix=%s "
         "product_type=%s amount_minor=%s currency=%s",
@@ -447,7 +498,7 @@ def _handle_checkout(
         {
             "checkoutId": session.checkout_id,
             "integrity": session.integrity,
-            "widgetScriptUrl": session.widget_url,
+            "sdkUrl": session.sdk_url,
             "shopperResultUrl": cfg.billing_shopper_result_url,
             "purchaseId": purchase_id,
             "amountMinor": checkout_product.amount_minor,
@@ -518,79 +569,216 @@ def _handle_checkout_status(
     return _json_response(200, {"status": status.strip()}, cors_origin=cors)
 
 
-def _handle_hyperpay_webhook(
+def _parse_checkout_complete_request(raw: bytes) -> tuple[str, str] | None:
+    """Return ``(purchase_id, result_jwt)``; ``None`` when either is missing."""
+    if not raw:
+        return None
+    try:
+        payload = json.loads(raw.decode("utf-8"))
+    except (json.JSONDecodeError, UnicodeDecodeError):
+        return None
+    if not isinstance(payload, dict):
+        return None
+    purchase_id = str(payload.get("purchaseId") or payload.get("purchase_id") or "").strip()
+    result_jwt = str(payload.get("resultJwt") or payload.get("result_jwt") or "").strip()
+    if not purchase_id or not result_jwt:
+        return None
+    return purchase_id, result_jwt
+
+
+def _payload_digest(result_jwt: str) -> str:
+    """Hash the result token so the queued event carries no reusable credential."""
+    return hashlib.sha256(result_jwt.encode("utf-8")).hexdigest()
+
+
+def _completion_event(
+    *,
+    completion: CheckoutCompletion,
+    purchase_id: str,
+    user_sub: str,
+    result_jwt: str,
+    environment: str,
+) -> BillingDomainEvent:
+    status = "paid" if completion.status == "paid" else "failed"
+    tran_ref = completion.provider_tran_ref
+    # Stable idempotency key for the fulfillment worker: a replayed callback for
+    # the same transaction collapses; without a tran ref the purchase is the key.
+    id_subject = tran_ref or purchase_id
+    provider_event_id = f"{_PROVIDER_NAME}:{id_subject}:{status}"
+    return BillingDomainEvent(
+        event_type=f"purchase.{status}",
+        provider=_PROVIDER_NAME,
+        provider_event_id=provider_event_id,
+        environment=environment,
+        user_sub=user_sub,
+        plan_id="",
+        payload_digest=_payload_digest(result_jwt),
+        purchase_id=purchase_id,
+        amount_minor=completion.amount_minor,
+        currency=completion.currency,
+        provider_tran_ref=tran_ref,
+    )
+
+
+def _handle_checkout_complete(
     event: Dict[str, Any],
     provider: PaymentProviderPort,
     cfg: BillingEdgeConfig,
 ) -> Dict[str, Any]:
-    webhook_secret = _webhook_secret_hex(cfg)
-    if not webhook_secret:
-        return _error_response(503, "billing_unconfigured", "Billing is not configured")
+    """Verify the shopper-returned result JWT and enqueue the purchase outcome.
 
-    headers = event.get("headers") or {}
-    iv_hex = _header_lookup(headers, "X-Initialization-Vector")
-    tag_hex = _header_lookup(headers, "X-Authentication-Tag")
-    if not iv_hex or not tag_hex:
-        return _json_response(200, {"status": "ok"})
+    Order is load → verify → consume → enqueue. Verification happens before the
+    binding is consumed so a forged or stale token cannot burn a legitimate
+    checkout, and consume happens before enqueue so a replayed callback can
+    never produce a second fulfillment event.
+    """
+    cors = _cors_origin_for_manage(event, cfg)
+    user_sub = _claims_sub(event)
+    if not user_sub:
+        return _error_response(401, "unauthorized", "Missing authenticated user", cors_origin=cors)
 
-    raw = _raw_body_bytes(event)
-    try:
-        ciphertext_hex = extract_hyperpay_webhook_ciphertext_hex(raw)
-        decrypted = provider.decrypt_webhook(
-            ciphertext_hex=ciphertext_hex,
-            iv_hex=iv_hex,
-            auth_tag_hex=tag_hex,
-            webhook_secret_hex=webhook_secret,
+    parsed = _parse_checkout_complete_request(_raw_body_bytes(event))
+    if parsed is None:
+        return _error_response(
+            400,
+            "invalid_request",
+            "purchaseId and resultJwt are required",
+            cors_origin=cors,
         )
-    except (ValueError, json.JSONDecodeError, UnicodeDecodeError):
+    purchase_id, result_jwt = parsed
+
+    catalog_arn = str(cfg.catalog_lambda_arn or "").strip()
+    if not catalog_arn:
+        return _error_response(503, "billing_unconfigured", "Billing is not configured", cors_origin=cors)
+
+    try:
+        loaded = _invoke_checkout_binding_load(
+            user_sub=user_sub,
+            purchase_id=purchase_id,
+            catalog_lambda_arn=catalog_arn,
+        )
+    except CatalogInvokeError:
+        return _error_response(503, "billing_unconfigured", "Billing is not configured", cors_origin=cors)
+
+    if loaded.get("blockReason") == "not_found":
+        return _error_response(
+            404,
+            "not_found",
+            _MANAGE_CONFLICT_MESSAGES["not_found"],
+            cors_origin=cors,
+        )
+    if loaded.get("consumed") is True:
         logger.info(
-            "webhook_decrypt_failed requestId=%s",
+            "checkout_complete_replay requestId=%s purchase_id=%s",
             _request_id(event),
+            purchase_id,
         )
-        return _error_response(401, "invalid_webhook", "Invalid webhook payload")
+        return _error_response(
+            409,
+            "already_completed",
+            "This checkout was already completed",
+            cors_origin=cors,
+        )
 
-    payload_digest = hashlib.sha256(decrypted).hexdigest()
-    request_id = _request_id(event)
+    checkout_jwk = loaded.get("checkoutJwk")
+    amount_minor = loaded.get("amountMinor")
+    currency = loaded.get("currency")
+    if not isinstance(checkout_jwk, dict) or not checkout_jwk:
+        # No key means the binding was never persisted: nothing can be verified.
+        return _error_response(503, "billing_unconfigured", "Billing is not configured", cors_origin=cors)
+    if isinstance(amount_minor, bool) or not isinstance(amount_minor, int):
+        return _error_response(503, "billing_unconfigured", "Billing is not configured", cors_origin=cors)
+    if not isinstance(currency, str) or not currency.strip():
+        return _error_response(503, "billing_unconfigured", "Billing is not configured", cors_origin=cors)
 
     try:
-        events = provider.parse_webhook(
-            decrypted,
-            deployment_environment=cfg.deployment_environment,
-            payload_digest=payload_digest,
+        completion = provider.complete_checkout(
+            result_jwt=result_jwt,
+            checkout_jwk=checkout_jwk,
+            expected_amount_minor=amount_minor,
+            expected_currency=currency,
         )
-    except EnvironmentMismatchError:
-        return _error_response(400, "environment_mismatch", "Webhook environment does not match deployment")
-    except InvalidCartMetadataError as exc:
-        return _error_response(400, "invalid_cart_metadata", str(exc))
+    except InvalidResultTokenError:
+        # One message for every rejection: signature, expiry, issuer, amount, and
+        # currency all look identical to the caller so the token leaks nothing.
+        logger.warning(
+            "checkout_complete_invalid_token requestId=%s purchase_id=%s",
+            _request_id(event),
+            purchase_id,
+        )
+        return _error_response(
+            400,
+            "invalid_result_token",
+            "The payment result could not be verified",
+            cors_origin=cors,
+        )
+    except BillingUnconfiguredError:
+        return _error_response(503, "billing_unconfigured", "Billing is not configured", cors_origin=cors)
+    except NotImplementedError:
+        return _error_response(501, "not_implemented", "Checkout is not implemented yet", cors_origin=cors)
 
-    if not events:
+    try:
+        claimed = _invoke_checkout_binding_consume(
+            user_sub=user_sub,
+            purchase_id=purchase_id,
+            catalog_lambda_arn=catalog_arn,
+        )
+    except CatalogInvokeError:
+        return _error_response(503, "billing_unconfigured", "Billing is not configured", cors_origin=cors)
+
+    if claimed.get("consumed") is not True:
         logger.info(
-            "webhook_no_domain_events requestId=%s digest_prefix=%s",
-            request_id,
-            payload_digest[:12],
+            "checkout_complete_lost_race requestId=%s purchase_id=%s",
+            _request_id(event),
+            purchase_id,
         )
-        return _json_response(200, {"status": "ok"})
+        return _error_response(
+            409,
+            "already_completed",
+            "This checkout was already completed",
+            cors_origin=cors,
+        )
 
-    queue_url = cfg.fulfillment_queue_url or ""
+    status = "paid" if completion.status == "paid" else "failed"
+    domain_event = _completion_event(
+        completion=completion,
+        purchase_id=purchase_id,
+        user_sub=user_sub,
+        result_jwt=result_jwt,
+        environment=cfg.deployment_environment,
+    )
+
     try:
-        _enqueue_domain_events(events, queue_url=queue_url)
+        _enqueue_domain_events([domain_event], queue_url=str(cfg.fulfillment_queue_url or ""))
     except EnqueueError:
-        logger.exception(
-            "webhook_enqueue_failed requestId=%s event_count=%s",
-            request_id,
-            len(events),
-        )
-        return _error_response(500, "enqueue_failed", "Failed to enqueue billing events")
-
-    for domain_event in events:
-        logger.info(
-            "webhook_enqueued requestId=%s provider_event_id=%s event_type=%s",
-            request_id,
-            domain_event.provider_event_id,
+        # The binding is already consumed, so a retry will report 409: the event
+        # has to be replayed by an operator from the logs, not by the browser.
+        logger.error(
+            "checkout_complete_enqueue_failed requestId=%s purchase_id=%s event_type=%s "
+            "provider_event_id=%s",
+            _request_id(event),
+            purchase_id,
             domain_event.event_type,
+            domain_event.provider_event_id,
+        )
+        return _error_response(
+            500,
+            "enqueue_failed",
+            "Payment was verified but fulfillment could not be scheduled",
+            cors_origin=cors,
         )
 
-    return _json_response(200, {"status": "ok"})
+    logger.info(
+        "checkout_complete_verified requestId=%s purchase_id=%s status=%s "
+        "provider_event_id=%s amount_minor=%s currency=%s",
+        _request_id(event),
+        purchase_id,
+        status,
+        domain_event.provider_event_id,
+        completion.amount_minor,
+        completion.currency,
+    )
+    return _json_response(200, {"status": status}, cors_origin=cors)
 
 
 def lambda_handler(event: Dict[str, Any], context: Any) -> Dict[str, Any]:
@@ -615,15 +803,13 @@ def lambda_handler(event: Dict[str, Any], context: Any) -> Dict[str, Any]:
                 "Billing is not configured",
                 cors_origin=_cors_origin_for_manage(event, cfg),
             )
-        if path == "/webhooks/payments/hyperpay":
-            return _error_response(503, "billing_unconfigured", "Billing is not configured")
         return _error_response(404, "not_found", "Not found")
 
     if method == "POST" and path == "/billing/checkout-session":
         return _handle_checkout(event, provider, cfg)
     if method == "POST" and path == "/billing/checkout-status":
         return _handle_checkout_status(event, provider, cfg)
-    if method == "POST" and path == "/webhooks/payments/hyperpay":
-        return _handle_hyperpay_webhook(event, provider, cfg)
+    if method == "POST" and path == "/billing/checkout-complete":
+        return _handle_checkout_complete(event, provider, cfg)
 
     return _error_response(404, "not_found", "Not found")

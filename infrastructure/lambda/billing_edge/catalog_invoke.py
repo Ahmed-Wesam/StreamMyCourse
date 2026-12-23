@@ -14,6 +14,7 @@ logger = logging.getLogger(__name__)
 _INTERNAL_CHECKOUT = "billing.checkout"
 _INTERNAL_CHECKOUT_STATUS = "billing.checkout_status"
 _INTERNAL_ROLLBACK = "billing.rollback_checkout"
+_INTERNAL_CHECKOUT_BINDING = "billing.checkout_binding"
 
 
 class CatalogInvokeError(Exception):
@@ -105,7 +106,7 @@ def invoke_billing_checkout_status(
     currency: str | None,
     catalog_lambda_arn: str,
 ) -> Dict[str, Any]:
-    """Read purchase row status from catalog (RDS only; no OPPWA poll)."""
+    """Read purchase row status from catalog (DSQL only; no provider poll)."""
     extra: Dict[str, Any] = {"purchaseId": purchase_id}
     if amount_minor is not None:
         extra["amountMinor"] = amount_minor
@@ -158,3 +159,63 @@ def invoke_billing_checkout_rollback(
             status,
             response.get("FunctionError"),
         )
+
+
+# --- Bank al Etihad per-checkout JWK binding (Slice G) ---------------------
+#
+# The edge holds no database connection, so the one-time capture-context JWK
+# lives on the pending purchase in RDS and is driven through catalog here.
+# ``persist`` raises ``ValueError`` inside the catalog when the purchase is not
+# the caller's (or has no row yet); that surfaces as a Lambda ``FunctionError``
+# and therefore as :class:`CatalogInvokeError` — callers must treat it as
+# "do not proceed", never as a soft warning.
+
+
+def invoke_checkout_binding_persist(
+    *,
+    user_sub: str,
+    purchase_id: str,
+    checkout_jwk: Dict[str, Any],
+    catalog_lambda_arn: str,
+) -> Dict[str, Any]:
+    """Store the checkout JWK on the caller's pending purchase."""
+    return _invoke_catalog_internal(
+        internal=_INTERNAL_CHECKOUT_BINDING,
+        user_sub=user_sub,
+        catalog_lambda_arn=catalog_lambda_arn,
+        extra={
+            "op": "persist",
+            "purchaseId": purchase_id,
+            "checkoutJwk": checkout_jwk,
+        },
+    )
+
+
+def invoke_checkout_binding_load(
+    *,
+    user_sub: str,
+    purchase_id: str,
+    catalog_lambda_arn: str,
+) -> Dict[str, Any]:
+    """Read the JWK, expected amount/currency, and consumed flag for a purchase."""
+    return _invoke_catalog_internal(
+        internal=_INTERNAL_CHECKOUT_BINDING,
+        user_sub=user_sub,
+        catalog_lambda_arn=catalog_lambda_arn,
+        extra={"op": "load", "purchaseId": purchase_id},
+    )
+
+
+def invoke_checkout_binding_consume(
+    *,
+    user_sub: str,
+    purchase_id: str,
+    catalog_lambda_arn: str,
+) -> Dict[str, Any]:
+    """Claim the binding exactly once; ``{"consumed": False}`` means a replay lost."""
+    return _invoke_catalog_internal(
+        internal=_INTERNAL_CHECKOUT_BINDING,
+        user_sub=user_sub,
+        catalog_lambda_arn=catalog_lambda_arn,
+        extra={"op": "consume", "purchaseId": purchase_id},
+    )

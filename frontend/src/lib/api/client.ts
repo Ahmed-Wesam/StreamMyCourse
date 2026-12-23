@@ -177,13 +177,13 @@ export function isWatermarkProfileIncompleteError(e: unknown): boolean {
   return e.status === 403 && e.code === 'watermark_profile_incomplete'
 }
 
-/** True when catalog cancel succeeded but PayTabs cancel_agreement failed (WS8 manage contract). */
+/** True when catalog cancel succeeded but the provider's cancel_agreement call failed. */
 export function isProviderCancelFailedError(e: unknown): boolean {
   if (!(e instanceof ApiError)) return false
   return e.status === 502 && e.code === 'provider_cancel_failed'
 }
 
-/** True when cancel succeeded in RDS but no provider agreement id exists to call PayTabs. */
+/** True when cancel succeeded in DSQL but no provider agreement id exists to cancel. */
 export function isProviderAgreementMissingError(e: unknown): boolean {
   if (!(e instanceof ApiError)) return false
   return e.status === 502 && e.code === 'provider_agreement_missing'

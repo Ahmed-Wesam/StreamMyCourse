@@ -18,10 +18,17 @@ def test_webhook_throttles_use_explicit_post_paths_not_star_star() -> None:
     for path in (
         "ResourcePath: '/webhooks/kinescope'",
         "ResourcePath: '/webhooks/kinescope/drm-auth'",
-        "ResourcePath: '/webhooks/payments/hyperpay'",
     ):
         assert path in stage_block
-    assert stage_block.count("HttpMethod: 'POST'") >= 3
+    assert stage_block.count("HttpMethod: 'POST'") >= 2
+
+
+def test_hyperpay_webhook_throttle_setting_is_gone() -> None:
+    """The /webhooks/payments/hyperpay route was deleted with the Bank al Etihad migration."""
+    text = _api_stack_text()
+    stage_block = text.split("CatalogApiStage:")[1].split("CatalogApi4xxAlarm:")[0]
+    assert "ResourcePath: '/webhooks/payments/hyperpay'" not in stage_block
+    assert "/webhooks/payments" not in stage_block
 
 
 def test_catalog_api_stage_does_not_enable_per_method_metrics() -> None:

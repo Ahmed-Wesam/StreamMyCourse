@@ -78,9 +78,9 @@ export default function TeacherPaymentSetup() {
       <div className="mb-6">
         <h1 className="text-2xl font-extrabold tracking-tight text-rs-navy">Pricing</h1>
         <p className="mt-2 text-sm text-rs-body">
-          Students buy individual courses or the all-access bundle through secure HyperPay checkout
-          on {BRAND_NAME}. Card processing is handled by HyperPay; platform operators configure
-          merchant credentials in AWS.
+          Students buy individual courses or the all-access bundle through secure card checkout on{' '}
+          {BRAND_NAME}. Card processing is handled by our payment provider; platform operators
+          configure merchant credentials in AWS.
         </p>
       </div>
 

@@ -110,15 +110,15 @@ Related ADRs: [0011 video provider / Kinescope](./adr-0011-video-provider-port-k
 | File | Layer | Notes |
 |------|-------|------|
 | `service.py` | Domain | `CourseAccessService.has_course_access` — signed-in access to published courses until payments return; owner/admin bypass |
-| `checkout_service.py` / `manage_service.py` | Application | Checkout precheck; bundle/course price manage |
+| `checkout_service.py` / `manage_service.py` | Application | Checkout precheck; Bank al Etihad binding (`persist_checkout_binding` / `load_checkout_binding` / `consume_checkout_binding`); bundle/course price manage |
 | `controller.py` | HTTP adapter | `POST /billing/checkout-session`, `GET /billing/bundle`, `GET /billing/purchases`, price/bundle PATCH routes |
-| `internal_checkout.py` | Internal | Fulfillment-facing helpers invoked from billing queue path |
-| `repo.py` | Persistence | `purchases`, `bundle_offers`, course price; checkout **`run_transaction`** + user-row lock; batched delete for user delete (**200**) |
+| `internal_checkout.py` | Internal | `billing.checkout` / `billing.checkout_status` / `billing.rollback_checkout` and `billing.checkout_binding` (ops `persist` / `load` / `consume`) — invoked by the billing edge, which has no DB access |
+| `repo.py` | Persistence | `purchases` (incl. `checkout_jwk` / `checkout_consumed_at`), `bundle_offers`, course price; checkout **`run_transaction`** + user-row lock; batched delete for user delete (**200**) |
 | `ports.py` / `models.py` | Contracts / domain | Purchase repository Protocol and models |
 
 **Supersedes** subscription module / `access-policy-v1` subscription rules (ADR 0013).
 
-**Payments:** the HyperPay edge, fulfillment worker, and payments stack were removed. Rebuild from the local plan `plans/payment-rebuild.md` (not in git).
+**Payments:** the billing edge ([`infrastructure/lambda/billing_edge/`](../../infrastructure/lambda/billing_edge/)) and fulfillment worker ([`infrastructure/lambda/billing_fulfillment/`](../../infrastructure/lambda/billing_fulfillment/)) run on **Bank al Etihad Payments+** (CyberSource Unified Checkout) — [ADR-0018](./adr-0018-bank-al-etihad-unified-checkout.md); ops in [`billing-ops-runbook.md`](../../infrastructure/docs/billing-ops-runbook.md).
 
 ### `services/billing_merchant/` (implemented)
 
@@ -209,7 +209,7 @@ Cross-cutting utilities shared by multiple contexts:
 | Package / stack | Role |
 |-----------------|------|
 | `infrastructure/lambda/video_provider_edge/` | Kinescope HTTP (no VPC) — ADR 0011 |
-| Payments | Removed. Rebuild from local `plans/payment-rebuild.md` (not in git). |
+| `infrastructure/lambda/billing_edge/` | Checkout session/completion (no VPC); Bank al Etihad capture context + result-JWT verification — ADR 0018 |
 | `infrastructure/lambda/transactional_mail/` | Zoho SMTP consumer — contact + notify; same secret posture as CustomEmailSender |
 | `infrastructure/lambda/media_cleanup/` | Async S3 deletes after course/media delete |
 | `infrastructure/lambda/cognito_pre_signup/` | Account linking / duplicate email — ADR 0014 |

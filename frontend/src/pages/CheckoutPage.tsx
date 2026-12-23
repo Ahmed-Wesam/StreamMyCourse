@@ -2,10 +2,11 @@
 import { Link, useNavigate, useSearchParams } from 'react-router-dom'
 
 import instructorPhoto from '../assets/prototype/instructor.jpg'
-import { HyperPayWidget } from '../components/billing/HyperPayWidget'
 import { usePageReveal } from '../components/auth/usePageReveal'
-import { createCheckoutSession, getBundle, getPurchases } from '../lib/api/billing'
+import { PaymentSdkWidget } from '../components/billing/PaymentSdkWidget'
+import { checkoutComplete, createCheckoutSession, getBundle, getPurchases } from '../lib/api/billing'
 import { getCourse } from '../lib/api/catalog'
+import { ApiError, isBillingUnconfiguredError } from '../lib/api/client'
 import { listPublishedCourses, type PublicCatalogCourse } from '../lib/api/public-catalog'
 import { hasSignedInIdToken } from '../lib/api/session'
 import type { CheckoutProductType, CheckoutSessionResponse } from '../lib/api/types'
@@ -60,7 +61,7 @@ const CHECKOUT_FAQ: { q: string; a: ReactNode }[] = [
   },
   {
     q: 'What payment methods are supported?',
-    a: 'We accept Visa and Mastercard through HyperPay. All transactions are encrypted and Research Spectrum does not store card details.',
+    a: 'We accept Visa and Mastercard. All transactions are encrypted and Research Spectrum does not store card details.',
   },
   {
     q: 'What is the refund policy?',
@@ -105,6 +106,27 @@ function byCatalogOrder(courses: PublicCatalogCourse[]): PublicCatalogCourse[] {
 function jodPrice(amountMinor: number | null | undefined): string | null {
   if (typeof amountMinor !== 'number' || !Number.isFinite(amountMinor) || amountMinor <= 0) return null
   return formatJodMinor(amountMinor)
+}
+
+/** User copy when the server cannot verify or settle the provider's result token. */
+function paymentCompleteUserMessage(err: unknown): string {
+  if (err instanceof ApiError) {
+    if (err.code === 'invalid_result_token') {
+      return 'We could not verify the payment result. Please try again, or contact support if the problem continues.'
+    }
+    if (err.status === 404 || err.code === 'not_found') {
+      return 'This checkout could not be found. Please start the purchase again from the course page.'
+    }
+    if (isBillingUnconfiguredError(err)) {
+      return 'Purchases are not available right now. Please try again later.'
+    }
+  }
+  return 'Your payment could not be confirmed. Please try again, or contact support if the problem continues.'
+}
+
+/** The API reports this when the same checkout already settled (retry / double submit). */
+function isCheckoutAlreadyCompleted(err: unknown): boolean {
+  return err instanceof ApiError && err.status === 409 && err.code === 'already_completed'
 }
 
 function Icon({ children, strokeWidth = '2' }: { children: ReactNode; strokeWidth?: string }) {
@@ -171,7 +193,9 @@ export default function CheckoutPage() {
   const [checkboxErrors, setCheckboxErrors] = useState<{ terms?: boolean; privacy?: boolean; refund?: boolean }>({})
   const [submitting, setSubmitting] = useState(false)
   const [submitError, setSubmitError] = useState<string | null>(null)
-  const [widgetSession, setWidgetSession] = useState<CheckoutSessionResponse | null>(null)
+  const [paymentSession, setPaymentSession] = useState<CheckoutSessionResponse | null>(null)
+  const [paymentError, setPaymentError] = useState<string | null>(null)
+  const [settling, setSettling] = useState(false)
   const [openFaq, setOpenFaq] = useState<number | null>(null)
 
   const orderedCourses = useMemo(() => byCatalogOrder(catalogCourses), [catalogCourses])
@@ -393,7 +417,7 @@ export default function CheckoutPage() {
       })
       if (
         !session.checkoutId?.trim() ||
-        !session.widgetScriptUrl?.trim() ||
+        !session.sdkUrl?.trim() ||
         !session.shopperResultUrl?.trim() ||
         !(session.purchaseId ?? '').trim()
       ) {
@@ -412,7 +436,8 @@ export default function CheckoutPage() {
           setCheckoutPendingContext({ purchaseId, productType: 'bundle' })
         }
       }
-      setWidgetSession(session)
+      setPaymentSession(session)
+      setPaymentError(null)
     } catch (err) {
       setSubmitError(catalogApiUserMessage(err, 'checkout'))
     } finally {
@@ -441,6 +466,37 @@ export default function CheckoutPage() {
       : priceLabel
         ? `Complete Purchase — ${priceLabel}`
         : 'Complete Purchase'
+
+  const onPaymentComplete = useCallback(
+    async (resultJwt: string) => {
+      const purchaseId = (paymentSession?.purchaseId ?? '').trim()
+      if (!purchaseId) {
+        setPaymentError(paymentCompleteUserMessage(null))
+        return
+      }
+      setSettling(true)
+      setPaymentError(null)
+      try {
+        await checkoutComplete(purchaseId, resultJwt)
+        navigate('/billing/result')
+      } catch (err) {
+        // A duplicate completion still means the purchase is settled server-side — the result
+        // page polls checkout-status, so treat it as success instead of showing an error.
+        if (isCheckoutAlreadyCompleted(err)) {
+          navigate('/billing/result')
+          return
+        }
+        setPaymentError(paymentCompleteUserMessage(err))
+      } finally {
+        setSettling(false)
+      }
+    },
+    [navigate, paymentSession],
+  )
+
+  const onPaymentError = useCallback((message: string) => {
+    setPaymentError(message)
+  }, [])
 
   if (!checkoutParams) {
     return (
@@ -612,7 +668,7 @@ export default function CheckoutPage() {
                       autoComplete="given-name"
                       value={givenName}
                       onChange={(e) => setGivenName(e.target.value)}
-                      disabled={signedIn !== true || Boolean(widgetSession)}
+                      disabled={signedIn !== true || Boolean(paymentSession)}
                     />
                     {fieldErrors.givenName ? <span className="err-msg">{fieldErrors.givenName}</span> : null}
                   </div>
@@ -625,7 +681,7 @@ export default function CheckoutPage() {
                       autoComplete="family-name"
                       value={surname}
                       onChange={(e) => setSurname(e.target.value)}
-                      disabled={signedIn !== true || Boolean(widgetSession)}
+                      disabled={signedIn !== true || Boolean(paymentSession)}
                     />
                     {fieldErrors.surname ? <span className="err-msg">{fieldErrors.surname}</span> : null}
                   </div>
@@ -639,7 +695,7 @@ export default function CheckoutPage() {
                     autoComplete="street-address"
                     value={street}
                     onChange={(e) => setStreet(e.target.value)}
-                    disabled={signedIn !== true || Boolean(widgetSession)}
+                    disabled={signedIn !== true || Boolean(paymentSession)}
                   />
                   {fieldErrors.street ? <span className="err-msg">{fieldErrors.street}</span> : null}
                 </div>
@@ -653,7 +709,7 @@ export default function CheckoutPage() {
                       autoComplete="address-level2"
                       value={city}
                       onChange={(e) => setCity(e.target.value)}
-                      disabled={signedIn !== true || Boolean(widgetSession)}
+                      disabled={signedIn !== true || Boolean(paymentSession)}
                     />
                     {fieldErrors.city ? <span className="err-msg">{fieldErrors.city}</span> : null}
                   </div>
@@ -666,7 +722,7 @@ export default function CheckoutPage() {
                       autoComplete="address-level1"
                       value={stateRegion}
                       onChange={(e) => setStateRegion(e.target.value)}
-                      disabled={signedIn !== true || Boolean(widgetSession)}
+                      disabled={signedIn !== true || Boolean(paymentSession)}
                     />
                     {fieldErrors.state ? <span className="err-msg">{fieldErrors.state}</span> : null}
                   </div>
@@ -681,7 +737,7 @@ export default function CheckoutPage() {
                       autoComplete="postal-code"
                       value={postcode}
                       onChange={(e) => setPostcode(e.target.value)}
-                      disabled={signedIn !== true || Boolean(widgetSession)}
+                      disabled={signedIn !== true || Boolean(paymentSession)}
                     />
                     {fieldErrors.postcode ? <span className="err-msg">{fieldErrors.postcode}</span> : null}
                   </div>
@@ -691,7 +747,7 @@ export default function CheckoutPage() {
                       id="billCountry"
                       value={billCountry}
                       onChange={(e) => setBillCountry(e.target.value)}
-                      disabled={signedIn !== true || Boolean(widgetSession)}
+                      disabled={signedIn !== true || Boolean(paymentSession)}
                     >
                       <option value="">Select…</option>
                       {CHECKOUT_COUNTRIES.map((country) => (
@@ -706,8 +762,8 @@ export default function CheckoutPage() {
               </div>
             </div>
 
-            {widgetSession ? (
-              <div className="form-card" style={{ marginBottom: 16 }} data-testid="checkout-hyperpay-widget">
+            {paymentSession ? (
+              <div className="form-card" style={{ marginBottom: 16 }} data-testid="checkout-payment-widget">
                 <div className="fc-section">
                   <div className="fc-sec-head">
                     <div className="fc-sec-num">2</div>
@@ -716,11 +772,28 @@ export default function CheckoutPage() {
                   <p style={{ fontSize: '13.5px', color: 'var(--body)', marginBottom: 12 }}>
                     {checkoutCardHandledByProvider}
                   </p>
-                  <HyperPayWidget
-                    widgetScriptUrl={widgetSession.widgetScriptUrl}
-                    integrity={widgetSession.integrity}
-                    shopperResultUrl={widgetSession.shopperResultUrl}
+                  <PaymentSdkWidget
+                    sdkUrl={paymentSession.sdkUrl}
+                    integrity={paymentSession.integrity}
+                    checkoutToken={paymentSession.checkoutId}
+                    onComplete={(resultJwt) => void onPaymentComplete(resultJwt)}
+                    onError={onPaymentError}
                   />
+                  {settling ? (
+                    <p style={{ fontSize: '13.5px', color: 'var(--body)', marginTop: 12 }} role="status">
+                      Confirming your payment…
+                    </p>
+                  ) : null}
+                  {paymentError ? (
+                    <div className="form-err visible" role="alert" data-testid="checkout-payment-error">
+                      <Icon>
+                        <circle cx="12" cy="12" r="10" />
+                        <line x1="12" y1="8" x2="12" y2="12" />
+                        <line x1="12" y1="16" x2="12.01" y2="16" />
+                      </Icon>
+                      <span>{paymentError}</span>
+                    </div>
+                  ) : null}
                 </div>
               </div>
             ) : null}
@@ -728,7 +801,7 @@ export default function CheckoutPage() {
             <div className="form-card">
               <div className="fc-section">
                 <div className="fc-sec-head">
-                  <div className="fc-sec-num">{widgetSession ? '3' : '2'}</div>
+                  <div className="fc-sec-num">{paymentSession ? '3' : '2'}</div>
                   <div className="fc-sec-title">Confirmation</div>
                 </div>
                 <div className="cb-row">
@@ -856,7 +929,7 @@ export default function CheckoutPage() {
                   type="button"
                   className="btn btn-primary os-btn"
                   data-testid="checkout-submit"
-                  disabled={submitting || Boolean(loadError) || alreadyOwned || Boolean(widgetSession)}
+                  disabled={submitting || Boolean(loadError) || alreadyOwned || Boolean(paymentSession)}
                   onClick={() => void onSubmit()}
                 >
                   <span>{submitLabel}</span>
@@ -881,7 +954,7 @@ export default function CheckoutPage() {
                   color: 'var(--muted)',
                 }}
               >
-                <div style={{ marginBottom: 8 }}>Accepted: Visa, Mastercard (HyperPay)</div>
+                <div style={{ marginBottom: 8 }}>Accepted: Visa, Mastercard</div>
                 <div style={{ marginBottom: 8 }}>
                   Your certificate will be issued with a unique credential ID that employers and institutions can verify
                   online.

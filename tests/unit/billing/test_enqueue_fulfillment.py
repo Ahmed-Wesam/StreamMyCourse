@@ -18,8 +18,8 @@ _QUEUE_URL = "https://sqs.eu-west-1.amazonaws.com/123456789012/billing-fulfillme
 def _event(event_type: str = "purchase.paid") -> BillingDomainEvent:
     return BillingDomainEvent(
         event_type=event_type,
-        provider="hyperpay",
-        provider_event_id="hyperpay:TST1:000.000.000",
+        provider="bank_al_etihad",
+        provider_event_id="bank_al_etihad:TST1:000.000.000",
         environment="dev",
         user_sub="user-1",
         plan_id="",

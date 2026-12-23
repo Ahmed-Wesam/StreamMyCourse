@@ -1,4 +1,4 @@
-"""Contract: legacy PayTabs merchant status route removed from api-stack (HyperPay slice)."""
+"""Contract: legacy merchant status route removed from api-stack (one-time purchases slice)."""
 
 from __future__ import annotations
 

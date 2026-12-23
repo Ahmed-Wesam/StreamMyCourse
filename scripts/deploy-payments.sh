@@ -1,5 +1,18 @@
 #!/usr/bin/env bash
-# Deploy StreamMyCourse-Payments-prod: billing edge + fulfillment SQS/Lambda (WS2).
+# Deploy StreamMyCourse-Payments-{env}: billing edge + fulfillment SQS/Lambda (WS2).
+#
+# Payment provider (PAYMENT_PROVIDER): bank_al_etihad (default, live Payments+ checkout)
+# or mock (fake adapter for dev/CI).
+#
+# Bank al Etihad inputs, read from the environment and passed straight through as
+# CloudFormation parameters. Values are never echoed:
+#   BANK_ALETIHAD_SECRET_ARN    Secrets Manager ARN (streammycourse/bank-al-etihad/{env})
+#   BANK_ALETIHAD_AUTH_TOKEN    optional inline Payments+ API key; wins over the secret
+#   BANK_ALETIHAD_BASE_URL      Payments+ host (no safe default; required unless mock)
+#   BANK_ALETIHAD_CAPTURE_PATH  capture-context route (no safe default; required unless mock)
+# When the provider is not mock, at least one of BANK_ALETIHAD_SECRET_ARN /
+# BANK_ALETIHAD_AUTH_TOKEN must be set, and both BANK_ALETIHAD_BASE_URL and
+# BANK_ALETIHAD_CAPTURE_PATH must be non-empty.
 set -euo pipefail
 
 ENV="${1:?Usage: deploy-payments.sh <prod> <region> <artifact_bucket> <suffix>}"
@@ -173,77 +186,37 @@ aws s3 cp "$EDGE_ZIP" "s3://${ARTIFACT_BUCKET}/${EDGE_KEY}" --region "$REGION"
 echo "Uploading billing fulfillment s3://${ARTIFACT_BUCKET}/${FULFILL_KEY}"
 aws s3 cp "$FULFILL_ZIP" "s3://${ARTIFACT_BUCKET}/${FULFILL_KEY}" --region "$REGION"
 
-PAYMENT_PROVIDER="${PAYMENT_PROVIDER:-hyperpay}"
-HYPERPAY_SECRET_ARN="${HYPERPAY_SECRET_ARN:-}"
-HYPERPAY_ACCESS_TOKEN="${HYPERPAY_ACCESS_TOKEN:-}"
-HYPERPAY_ENTITY_ID="${HYPERPAY_ENTITY_ID:-}"
-HYPERPAY_WEBHOOK_SECRET="${HYPERPAY_WEBHOOK_SECRET:-}"
+PAYMENT_PROVIDER="${PAYMENT_PROVIDER:-bank_al_etihad}"
+BANK_ALETIHAD_SECRET_ARN="${BANK_ALETIHAD_SECRET_ARN:-}"
+BANK_ALETIHAD_AUTH_TOKEN="${BANK_ALETIHAD_AUTH_TOKEN:-}"
+BANK_ALETIHAD_BASE_URL="${BANK_ALETIHAD_BASE_URL:-}"
+BANK_ALETIHAD_CAPTURE_PATH="${BANK_ALETIHAD_CAPTURE_PATH:-}"
 BILLING_FULFILLMENT_ALERT_EMAIL="${BILLING_FULFILLMENT_ALERT_EMAIL:-}"
 
-# Hydrate HyperPay inline CFN params from streammycourse/hyperpay/{env} when GitHub/SM-only omits inline keys.
-if [[ -z "${HYPERPAY_ACCESS_TOKEN}" || -z "${HYPERPAY_ENTITY_ID}" ]]; then
-  SM_NAME="streammycourse/hyperpay/${ENV}"
-  if aws secretsmanager describe-secret --secret-id "$SM_NAME" --region "$REGION" >/dev/null 2>&1; then
-    SM_JSON="$(aws secretsmanager get-secret-value \
-      --secret-id "$SM_NAME" \
-      --region "$REGION" \
-      --query SecretString \
-      --output text 2>/dev/null || true)"
-    if [[ -n "${SM_JSON}" && "${SM_JSON}" != "None" ]]; then
-      if [[ -z "${HYPERPAY_SECRET_ARN}" ]]; then
-        HYPERPAY_SECRET_ARN="$(aws secretsmanager describe-secret \
-          --secret-id "$SM_NAME" \
-          --region "$REGION" \
-          --query ARN \
-          --output text 2>/dev/null || true)"
-      fi
-      if command -v python3 >/dev/null 2>&1; then
-        PY=python3
-      else
-        PY=python
-      fi
-      export SM_JSON
-      {
-        read -r _token || _token=""
-        read -r _entity || _entity=""
-        read -r _webhook || _webhook=""
-      } < <("$PY" -c 'import json, os; d=json.loads(os.environ["SM_JSON"]); print(d.get("access_token","")); print(d.get("entity_id","")); print(d.get("webhook_secret",""))' 2>/dev/null)
-      unset SM_JSON
-      if [[ -z "${HYPERPAY_ACCESS_TOKEN}" && -n "${_token}" ]]; then
-        HYPERPAY_ACCESS_TOKEN="$_token"
-      fi
-      if [[ -z "${HYPERPAY_ENTITY_ID}" && -n "${_entity}" ]]; then
-        HYPERPAY_ENTITY_ID="$_entity"
-      fi
-      if [[ -z "${HYPERPAY_WEBHOOK_SECRET}" && -n "${_webhook}" ]]; then
-        HYPERPAY_WEBHOOK_SECRET="$_webhook"
-      fi
-      unset _token _entity _webhook
-    fi
-  fi
-fi
-
-if [[ "$PAYMENT_PROVIDER" != "mock" && "$PAYMENT_PROVIDER" != "hyperpay" ]]; then
-  echo "PAYMENT_PROVIDER must be mock or hyperpay, got: $PAYMENT_PROVIDER" >&2
+case "$PAYMENT_PROVIDER" in
+bank_al_etihad | mock) ;;
+*)
+  echo "PAYMENT_PROVIDER must be bank_al_etihad or mock, got: $PAYMENT_PROVIDER" >&2
   exit 1
-fi
+  ;;
+esac
 
-# Fail deploy when HyperPay credentials are empty after GitHub env + SM hydration (mock skips).
+# Fail deploy when the live provider has no usable credentials or routes (mock skips).
 if [[ "$PAYMENT_PROVIDER" != "mock" ]]; then
   if [[ -z "${BILLING_SHOPPER_RESULT_URL}" ]]; then
     echo "BILLING_SHOPPER_RESULT_URL is empty; deploy edge hosting first or set StudentSiteUrl output" >&2
     exit 1
   fi
-  if [[ -z "${HYPERPAY_ACCESS_TOKEN}" ]]; then
-    echo "HYPERPAY_ACCESS_TOKEN is empty after hydration; set GitHub secrets or SM streammycourse/hyperpay/${ENV} with non-empty access_token" >&2
+  if [[ -z "${BANK_ALETIHAD_BASE_URL}" ]]; then
+    echo "BANK_ALETIHAD_BASE_URL is empty; set it to the Payments+ host (test https://merchant-order-token.baelab.net, prod https://merchant-order-token.bankaletihad.com)" >&2
     exit 1
   fi
-  if [[ -z "${HYPERPAY_ENTITY_ID}" ]]; then
-    echo "HYPERPAY_ENTITY_ID is empty after hydration; set GitHub secrets or SM streammycourse/hyperpay/${ENV} with non-empty entity_id" >&2
+  if [[ -z "${BANK_ALETIHAD_CAPTURE_PATH}" ]]; then
+    echo "BANK_ALETIHAD_CAPTURE_PATH is empty; set the capture-context route for this environment (test /v1/payments/capture-context, prod /v1/payments/app2/capture-context)" >&2
     exit 1
   fi
-  if [[ -z "${HYPERPAY_WEBHOOK_SECRET}" ]]; then
-    echo "HYPERPAY_WEBHOOK_SECRET is empty after hydration; set GitHub prod secret or SM streammycourse/hyperpay/${ENV} webhook_secret (HyperPay Administration → Webhooks)" >&2
+  if [[ -z "${BANK_ALETIHAD_SECRET_ARN}" && -z "${BANK_ALETIHAD_AUTH_TOKEN}" ]]; then
+    echo "Bank al Etihad credentials missing: set BANK_ALETIHAD_SECRET_ARN (streammycourse/bank-al-etihad/${ENV}) or BANK_ALETIHAD_AUTH_TOKEN" >&2
     exit 1
   fi
 fi
@@ -303,10 +276,10 @@ aws cloudformation deploy \
   "DsqlEndpoint=${DSQL_ENDPOINT_PARAM}" \
   "DsqlClusterArn=${DSQL_CLUSTER_ARN_PARAM}" \
   "PaymentProvider=${PAYMENT_PROVIDER}" \
-  "HyperpaySecretArn=${HYPERPAY_SECRET_ARN}" \
-  "HyperpayAccessToken=${HYPERPAY_ACCESS_TOKEN}" \
-  "HyperpayEntityId=${HYPERPAY_ENTITY_ID}" \
-  "HyperpayWebhookSecret=${HYPERPAY_WEBHOOK_SECRET}" \
+  "BankAlEtihadSecretArn=${BANK_ALETIHAD_SECRET_ARN}" \
+  "BankAlEtihadAuthToken=${BANK_ALETIHAD_AUTH_TOKEN}" \
+  "BankAlEtihadBaseUrl=${BANK_ALETIHAD_BASE_URL}" \
+  "BankAlEtihadCapturePath=${BANK_ALETIHAD_CAPTURE_PATH}" \
   "BillingFulfillmentAlertEmail=${BILLING_FULFILLMENT_ALERT_EMAIL}" \
   "CatalogLambdaArn=${CATALOG_LAMBDA_ARN}" \
   "BillingShopperResultUrl=${BILLING_SHOPPER_RESULT_URL}" \

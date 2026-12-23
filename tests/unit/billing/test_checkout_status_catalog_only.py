@@ -1,4 +1,4 @@
-"""WS2 slim checkout-status — catalog purchaseId only, no HyperPay GET /payment poll."""
+"""WS2 slim checkout-status — catalog purchaseId only, no provider payment poll."""
 
 from __future__ import annotations
 
@@ -23,10 +23,10 @@ def _edge_config(**overrides: Any) -> BillingEdgeConfig:
     base: Dict[str, Any] = {
         "deployment_environment": "dev",
         "payment_provider": "mock",
-        "hyperpay_secret_arn": None,
-        "hyperpay_access_token": None,
-        "hyperpay_entity_id": None,
-        "hyperpay_webhook_secret": None,
+        "bank_al_etihad_auth_token": None,
+        "bank_al_etihad_base_url": None,
+        "bank_al_etihad_capture_path": None,
+        "bank_al_etihad_secret_arn": None,
         "fulfillment_queue_url": None,
         "catalog_lambda_arn": _CATALOG_ARN,
         "billing_shopper_result_url": "https://student.example.com/billing/result",
@@ -57,7 +57,7 @@ def _checkout_status_event(**overrides: Any) -> Dict[str, Any]:
     return evt
 
 
-def test_checkout_status_handler_does_not_use_hyperpay_poll_helpers() -> None:
+def test_checkout_status_handler_does_not_use_provider_poll_helpers() -> None:
     """Slim edge must not call fetch_checkout_result or parse_checkout_payment_poll."""
     handler_path = BILLING_EDGE_DIR / "handler.py"
     assert handler_path.is_file(), "billing_edge handler.py missing"
@@ -75,7 +75,7 @@ def test_checkout_status_invokes_catalog_with_purchase_id_only(
     class NoPollProvider:
         def fetch_checkout_result(self, checkout_id: str) -> Dict[str, Any]:
             fetch_calls.append(checkout_id)
-            raise AssertionError("checkout-status must not poll HyperPay")
+            raise AssertionError("checkout-status must not poll the payment provider")
 
     monkeypatch.setattr(billing_edge_handler, "_load_config", lambda: _edge_config())
     monkeypatch.setattr(

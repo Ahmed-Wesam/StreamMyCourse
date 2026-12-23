@@ -209,7 +209,7 @@ def test_fulfillment_paid_grants_course_access(api: ApiClient, course_factory, l
     try:
         event = BillingDomainEvent(
             event_type="purchase.paid",
-            provider="hyperpay",
+            provider="bank_al_etihad",
             provider_event_id=provider_event_id,
             environment=env,
             user_sub=student_sub,

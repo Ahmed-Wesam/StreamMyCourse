@@ -1,27 +1,36 @@
-"""Mock HyperPay adapter — no outbound HTTP (dev/CI only)."""
+"""Mock payment adapter — no outbound HTTP (dev/CI only)."""
 
 from __future__ import annotations
 
-import json
-from typing import Any
-
-from domain.events import BillingDomainEvent
-from providers.hyperpay_adapter import HyperPayAdapter, parse_hyperpay_webhook
 from domain.checkout_billing import CheckoutBillingContact
-from providers.port import CheckoutProduct, HyperPayCheckoutResult, SubscribeSessionResult
-
-_MOCK_HYPERPAY_WIDGET_URL = (
-    "https://mock.hyperpay.example/v1/paymentWidgets.js?checkoutId=MOCK-HP-CHECKOUT"
+from domain.events import BillingDomainEvent
+from providers.port import (
+    CheckoutCompletion,
+    CheckoutProduct,
+    CheckoutSessionResult,
 )
 
-_PURCHASE_ID = "c0000000-0000-4000-8000-000000000001"
-_COURSE_ID = "b0000000-0000-4000-8000-000000000001"
-_USER_SUB = "student-sub-1"
-_CART_V2 = f"v2|dev|{_USER_SUB}|course|{_COURSE_ID}|{_PURCHASE_ID}"
+# Opaque checkout id kept stable so the student SPA contract does not churn here.
+_MOCK_CHECKOUT_ID = "MOCK-CHECKOUT"
+_MOCK_SDK_URL = "https://mock-checkout.invalid/v1/sdk.js?checkoutId=MOCK-CHECKOUT"
+
+# Shape-only stand-in for the per-checkout capture-context JWK. The mock never
+# verifies a signature, so the key material is irrelevant — it only has to be a
+# non-empty object so the edge's "no JWK means no verification" guard passes.
+MOCK_CHECKOUT_JWK: dict[str, str] = {
+    "kty": "RSA",
+    "n": "mock-modulus-not-a-real-key",
+    "e": "AQAB",
+}
 
 
-class MockHyperPayAdapter:
-    """Fake HyperPay provider for local runs and CI."""
+class MockPaymentAdapter:
+    """Fake payment provider for local runs and CI.
+
+    Satisfies ``PaymentProviderPort`` without contacting an acquirer. Checkout
+    creation returns a fixed session; ``complete_checkout`` always reports a paid
+    outcome for the amount it was asked to verify.
+    """
 
     def create_checkout(
         self,
@@ -33,37 +42,29 @@ class MockHyperPayAdapter:
         product: CheckoutProduct,
         customer_email: str,
         billing: CheckoutBillingContact,
-    ) -> HyperPayCheckoutResult:
+    ) -> CheckoutSessionResult:
         _ = user_sub, purchase_id, product_type, course_id, product, customer_email, billing
-        return HyperPayCheckoutResult(
-            checkout_id="MOCK-HP-CHECKOUT",
-            widget_url=_MOCK_HYPERPAY_WIDGET_URL,
+        return CheckoutSessionResult(
+            checkout_id=_MOCK_CHECKOUT_ID,
+            sdk_url=_MOCK_SDK_URL,
             integrity="sha384-mock",
+            checkout_jwk=dict(MOCK_CHECKOUT_JWK),
         )
 
-    def fetch_checkout_result(self, checkout_id: str) -> dict[str, Any]:
-        _ = checkout_id
-        return {
-            "id": "MOCK-PAYMENT",
-            "merchantTransactionId": _CART_V2,
-            "amount": "50.000",
-            "currency": "JOD",
-            "result": {"code": "000.200.000", "description": "Pending"},
-        }
-
-    @staticmethod
-    def decrypt_webhook(
+    def complete_checkout(
+        self,
         *,
-        ciphertext_hex: bytes | str,
-        iv_hex: str,
-        auth_tag_hex: str,
-        webhook_secret_hex: str,
-    ) -> bytes:
-        return HyperPayAdapter.decrypt_webhook(
-            ciphertext_hex=ciphertext_hex,
-            iv_hex=iv_hex,
-            auth_tag_hex=auth_tag_hex,
-            webhook_secret_hex=webhook_secret_hex,
+        result_jwt: str,
+        checkout_jwk: dict,
+        expected_amount_minor: int,
+        expected_currency: str,
+    ) -> CheckoutCompletion:
+        _ = result_jwt, checkout_jwk
+        return CheckoutCompletion(
+            status="paid",
+            provider_tran_ref=_MOCK_CHECKOUT_ID,
+            amount_minor=int(expected_amount_minor),
+            currency=(expected_currency or "").strip().upper() or None,
         )
 
     def parse_webhook(
@@ -73,36 +74,5 @@ class MockHyperPayAdapter:
         deployment_environment: str,
         payload_digest: str = "",
     ) -> list[BillingDomainEvent]:
-        return parse_hyperpay_webhook(
-            raw_body,
-            deployment_environment=deployment_environment,
-            payload_digest=payload_digest,
-        )
-
-    def create_sale_session(
-        self,
-        *,
-        user_sub: str,
-        purchase_id: str,
-        product_type: str,
-        course_id: str | None,
-        product: CheckoutProduct,
-    ) -> SubscribeSessionResult:
-        _ = user_sub, purchase_id, product_type, course_id, product
+        _ = raw_body, deployment_environment, payload_digest
         raise NotImplementedError()
-
-    def verify_webhook(
-        self,
-        raw_body: bytes,
-        signature_header: str,
-        server_key: str = "",
-    ) -> bool:
-        _ = raw_body, signature_header, server_key
-        return False
-
-    def cancel_agreement(self, agreement_id: str) -> None:
-        _ = agreement_id
-
-    @staticmethod
-    def sample_notification_bytes(sample: dict) -> bytes:
-        return json.dumps(sample, separators=(",", ":")).encode("utf-8")

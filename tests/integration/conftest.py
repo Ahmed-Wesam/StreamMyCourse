@@ -294,7 +294,7 @@ def subscribed_course(
 ):
     """Factory that creates a published course with a lesson and grants subscription access.
 
-    Returns a tuple (course_id, lesson_id). Uses mock PayTabs IPN instead of enroll.
+    Returns a tuple (course_id, lesson_id). Uses a mock provider result token instead of enroll.
     Skips when billing webhook prerequisites are unavailable.
     """
     from helpers.billing_access import ensure_student_subscription

@@ -42,8 +42,8 @@ from models import purchase_fulfillment_for_event  # noqa: E402
 def _purchase_event(**overrides: object) -> BillingDomainEvent:
     base = dict(
         event_type="purchase.paid",
-        provider="hyperpay",
-        provider_event_id="hyperpay:TST1:A",
+        provider="bank_al_etihad",
+        provider_event_id="bank_al_etihad:TST1:A",
         environment="dev",
         user_sub="cognito-sub-1",
         plan_id="",

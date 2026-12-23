@@ -6,7 +6,7 @@
 
 ## Context
 
-Engineers need an isolated **`dev`** API and Cognito pool for localhost work without writing prod DSQL data. Cost must stay low: no second CloudFront, VPC, RDS, HyperPay, Zoho, or Kinescope on dev. Customer traffic remains on **`prod`** (`researchspectrum.org`, `StreamMyCourse-Api-prod`).
+Engineers need an isolated **`dev`** API and Cognito pool for localhost work without writing prod DSQL data. Cost must stay low: no second CloudFront, VPC, RDS, Bank al Etihad, Zoho, or Kinescope on dev. Customer traffic remains on **`prod`** (`researchspectrum.org`, `StreamMyCourse-Api-prod`).
 
 ## Decision
 

@@ -44,6 +44,15 @@ if [[ "$VIDEO_PROVIDER" == "kinescope" ]]; then
 fi
 
 export BILLING_TEACHER_SUB="${BILLING_TEACHER_SUB:-}"
+
+# Payment provider inputs for scripts/deploy-payments.sh (validated there; never echoed).
+# Exported so the child deploy sees them even when the caller set them unexported.
+export PAYMENT_PROVIDER="${PAYMENT_PROVIDER:-bank_al_etihad}"
+export BANK_ALETIHAD_SECRET_ARN="${BANK_ALETIHAD_SECRET_ARN:-}"
+export BANK_ALETIHAD_AUTH_TOKEN="${BANK_ALETIHAD_AUTH_TOKEN:-}"
+export BANK_ALETIHAD_BASE_URL="${BANK_ALETIHAD_BASE_URL:-}"
+export BANK_ALETIHAD_CAPTURE_PATH="${BANK_ALETIHAD_CAPTURE_PATH:-}"
+
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 TEMPLATE_DIR="$ROOT/infrastructure/templates"
 LAMBDA_DIR="$ROOT/infrastructure/lambda/catalog"

@@ -1,4 +1,8 @@
-"""Shopper billing contact for HyperPay checkout POST (OPPWA parameters)."""
+"""Shopper billing contact collected by the checkout form.
+
+Provider-neutral: the acquirer-specific mapping (if any) happens inside the
+payment adapter, never here.
+"""
 
 from __future__ import annotations
 

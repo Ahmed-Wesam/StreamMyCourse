@@ -1,9 +1,11 @@
-# Billing ops runbook (HyperPay, JOD one-time purchases)
+# Billing ops runbook (Bank al Etihad Payments+, JOD one-time purchases)
 
-**Stack:** `StreamMyCourse-Payments-prod` ([`payments-stack.yaml`](../templates/payments-stack.yaml))  
-**Decision records:** [ADR-0013](../../plans/architecture/adr-0013-one-time-purchases-bundle-entitlements.md) (entitlements), [ADR-0015](../../plans/architecture/adr-0015-hyperpay-copyandpay-jod.md) (HyperPay / JOD).
+**Stack:** `StreamMyCourse-Payments-prod` ([`payments-stack.yaml`](../templates/payments-stack.yaml))
+**Decision records:** [ADR-0013](../../plans/architecture/adr-0013-one-time-purchases-bundle-entitlements.md) (entitlements), [ADR-0018](../../plans/architecture/adr-0018-bank-al-etihad-unified-checkout.md) (provider, trust model).
 
-**Scope:** One-time **course** or **bundle** checkout; access follows RDS **`purchases`** (`paid` / `revoked`). Subscription tables were removed (migration **015**). Prices are **JOD fils** (whole dinars only; migration **024**).
+**Scope:** One-time **course** or **bundle** checkout; access follows DSQL **`purchases`** (`paid` / `failed`). Subscription tables were removed (migration **015**). Prices are **JOD fils** (whole dinars only; migration **024**).
+
+The provider is **Bank al Etihad Payments+**, a merchant layer over **CyberSource Unified Checkout**. There is **no inbound webhook** and **no `refresh-payment-status`** at launch — completion is proven by a signed result JWT the shopper's browser returns.
 
 ---
 
@@ -11,9 +13,9 @@
 
 | Component | VPC | Role |
 |-----------|-----|------|
-| Catalog Lambda | **In VPC** | Checkout precheck, price manage, internal fulfillment — **no** outbound HyperPay HTTP |
-| Billing edge Lambda | **No VPC** | `POST /billing/checkout-session`, decrypt **`POST /webhooks/payments/hyperpay`** → enqueue SQS |
-| Billing fulfillment Lambda | In VPC | Apply `purchase.paid|failed|revoked` to RDS |
+| Catalog Lambda | **No VPC** | Checkout precheck, price manage, internal `billing.checkout_binding` (persist / load / consume), fulfillment — **no** outbound acquirer HTTP |
+| Billing edge Lambda | **No VPC** | `POST /billing/checkout-session`, `POST /billing/checkout-complete`, `POST /billing/checkout-status`; capture-context call; result-JWT verification; SQS enqueue |
+| Billing fulfillment Lambda | No VPC | Applies `purchase.paid\|failed` to DSQL `app.purchases` |
 
 ---
 
@@ -21,116 +23,161 @@
 
 | Variable | Purpose |
 |----------|---------|
-| `PAYMENT_PROVIDER` | `mock` (no outbound OPPWA) or `hyperpay` (live/test entity) |
-| `HYPERPAY_SECRET_ARN` | Secrets Manager ARN — preferred on prod |
-| `HYPERPAY_ACCESS_TOKEN` / `HYPERPAY_ENTITY_ID` | Optional inline (CI/local); prod uses SM |
-| `HYPERPAY_WEBHOOK_SECRET` | GitHub **`prod`** secret — HyperPay portal webhook encryption key (64-char hex per [their docs](https://hyperpay.docs.oppwa.com/tutorials/webhooks)); mirrored to SM `webhook_secret` and billing edge Lambda env on deploy |
-| `BILLING_SHOPPER_RESULT_URL` | Student SPA **`https://<student-host>/billing/result`** (HyperPay `shopperResultUrl`) |
+| `PAYMENT_PROVIDER` | `bank_al_etihad` (live Payments+) or `mock` (fake adapter for dev/CI). Any other value leaves billing unconfigured. |
+| `BANK_ALETIHAD_SECRET_ARN` | Secrets Manager ARN for `streammycourse/bank-al-etihad/{env}` — preferred on prod |
+| `BANK_ALETIHAD_AUTH_TOKEN` | Optional inline Payments+ API key (raw, **not** a Bearer token). Wins over the secret when set. |
+| `BANK_ALETIHAD_BASE_URL` | Acquirer host. No default — a wrong value fails at checkout. |
+| `BANK_ALETIHAD_CAPTURE_PATH` | Capture-context route. No default — it differs between test and prod. |
+| `BILLING_SHOPPER_RESULT_URL` | Student SPA **`https://<student-host>/billing/result`** |
+| `CATALOG_LAMBDA_ARN` | Target for checkout precheck and the binding ops |
+| `FULFILLMENT_QUEUE_URL` | Billing fulfillment SQS queue |
 
-Deploy sets `BILLING_SHOPPER_RESULT_URL` from the edge stack **StudentSiteUrl** ([`deploy-backend.sh`](../../scripts/deploy-backend.sh), [`deploy-payments.sh`](../../scripts/deploy-payments.sh)). Deploy **must not** pass an empty value (that disables HyperPay). If checkout returns **503** `billing_unconfigured` with **OPTIONS** also failing, verify this env on **StreamMyCourse-BillingEdge-prod**.
+Credentials resolve **inline env first, then Secrets Manager, merged per field** — so routing can be pinned in the stack while only the token lives in the secret. A partial set is treated as unconfigured (never a half-configured checkout).
+
+Deploy sets `BILLING_SHOPPER_RESULT_URL` from the edge stack **StudentSiteUrl** ([`deploy-backend.sh`](../../scripts/deploy-backend.sh), [`deploy-payments.sh`](../../scripts/deploy-payments.sh)). [`deploy-payments.sh`](../../scripts/deploy-payments.sh) fails fast when the provider is not `mock` and any of `BANK_ALETIHAD_BASE_URL`, `BANK_ALETIHAD_CAPTURE_PATH`, or a token/secret ARN is missing.
 
 ---
 
 ## Secrets Manager
 
-**Name:** `streammycourse/hyperpay/prod` (override with `HYPERPAY_SECRET_ID` in [`ensure-hyperpay-secret.sh`](../../scripts/ensure-hyperpay-secret.sh)).
+**Name:** `streammycourse/bank-al-etihad/prod` (override with `BANK_ALETIHAD_SECRET_ID`).
 
-**JSON shape (no secrets in tickets):**
+**JSON shape (never paste tokens into tickets):**
 
 ```json
 {
-  "access_token": "<Bearer token from HyperPay back office>",
-  "entity_id": "<Channel entity id>",
-  "api_host": "eu-test.oppwa.com",
-  "webhook_secret": "<64 hex chars>"
+  "auth_token": "<Payments+ API key from the bank>",
+  "base_url": "https://merchant-order-token.bankaletihad.com",
+  "capture_path": "/v1/payments/app2/capture-context"
 }
 ```
 
-**GitHub Environment `prod` secrets (operator):**
+Only `auth_token` is required by the script; `base_url` and `capture_path` are optional keys and are only written when the corresponding env var is set, so an existing secret keeps values it already has.
 
-- `HYPERPAY_ACCESS_TOKEN`
-- `HYPERPAY_ENTITY_ID`
-- `HYPERPAY_WEBHOOK_SECRET`
+**Provision or rotate:**
 
-Deploy job runs `ensure-hyperpay-secret.sh` before payments stack update. **Do not commit tokens.**
-
----
-
-## HyperPay test vs production
-
-| Mode | API host | When |
-|------|----------|------|
-| **Test** | `eu-test.oppwa.com` | Default in SM `api_host`; use test entity + test cards |
-| **Production** | `eu-prod.oppwa.com` | Live entity after HyperPay production approval |
-
-**Test cards (Research Spectrum test entity on `eu-test.oppwa.com`; amounts must be whole JOD, e.g. `50.00`):**
-
-| PAN | Expiry | CVV | Result |
-|-----|--------|-----|--------|
-| **4012000033330026** | 01/39 | 100 | Success (Visa) |
-| **5123450000000008** | 01/39 | 100 | Success (Mastercard) |
-| **5204730000002514** | 01/39 | 251 | Fail |
-
-Cardholder name: any name.
-
-Use only on **`eu-test.oppwa.com`**. Checkout **`POST /v1/checkouts`** from the billing edge includes **`testMode=EXTERNAL`** and **`customParameters[3DS2_enrolled]=true`** on that host only (HyperPay test entity setup). Student widget brands: **VISA**, **MASTER** ([`HyperPayWidget.tsx`](../../frontend/src/components/billing/HyperPayWidget.tsx)).
-
-**Canonical list prices:** **50 JOD** per course (`50_000` fils), **150 JOD** bundle (`150_000` fils) unless instructors change published prices.
-
----
-
-## Webhook URL (register with HyperPay)
-
-HyperPay sends **encrypted** `POST` notifications. Register in the HyperPay back office (exact menu varies):
-
-```text
-https://<api-gateway-host>/<stage>/webhooks/payments/hyperpay
+```bash
+export BANK_ALETIHAD_AUTH_TOKEN='<api key>'
+export BANK_ALETIHAD_BASE_URL='https://merchant-order-token.bankaletihad.com'
+export BANK_ALETIHAD_CAPTURE_PATH='/v1/payments/app2/capture-context'
+./scripts/ensure-bank-al-etihad-secret.sh
+# last stdout line: BANK_ALETIHAD_SECRET_ARN=<arn>
 ```
 
-Example prod pattern: resolve **`ApiEndpoint`** from `StreamMyCourse-Api-prod` stack output + stage name (typically `prod`).
+The token is never echoed. [`deploy-backend.yml`](../../.github/workflows/deploy-backend.yml) runs the same script before the prod deploy.
 
-**Headers (HyperPay → API Gateway):**
+**GitHub Environment `prod` secrets:**
 
-- Body: hex-encoded ciphertext
-- `X-Initialization-Vector`
-- `X-Authentication-Tag`
+- `BANK_ALETIHAD_AUTH_TOKEN` (required)
+- `BANK_ALETIHAD_BASE_URL` (required for the live provider)
+- `BANK_ALETIHAD_CAPTURE_PATH` (required for the live provider)
+- `BANK_ALETIHAD_SECRET_ARN` (optional; resolved from the secret name when absent)
 
-**Verification:** webhook secret in SM must match HyperPay portal. Mismatch → **401** `invalid_webhook`. Missing secret on edge → **503** `billing_unconfigured`. HyperPay webhook is **active** (portal **Click to Test** succeeded); encrypted notifications must decrypt with the portal key.
+Retire every `HYPERPAY_*` secret and confirm no `streammycourse/hyperpay/*` secret survives.
 
-**Activation (HyperPay back office):** HyperPay may send a probe `POST` without `X-Initialization-Vector` / `X-Authentication-Tag`. The billing edge responds **200** `{"status":"ok"}` and does **not** enqueue. Real notifications include both headers and encrypted body.
+---
 
-**Integration tests:** set **`INTEGRATION_HYPERPAY_WEBHOOK_SECRET`** (or `HYPERPAY_WEBHOOK_SECRET`) to the same hex key — never log the value. See [`tests/integration/README.md`](../../tests/integration/README.md).
+## Test vs production routing
+
+The **path differs as well as the host**, so both are separate parameters. Mixing them (prod host with the test path) returns a rejected capture context, not a redirect.
+
+| Mode | Base URL | Capture path |
+|------|----------|--------------|
+| **Test** | `https://merchant-order-token.baelab.net` | `/v1/payments/capture-context` |
+| **Production** | `https://merchant-order-token.bankaletihad.com` | `/v1/payments/app2/capture-context` |
+
+**Canonical list prices:** **50 JOD** per course (`50_000` fils), **150 JOD** bundle (`150_000` fils) unless instructors change published prices. Amounts must be whole dinars — `format_jod_major_units` rejects a partial dinar, which surfaces as `503 billing_unconfigured` at checkout.
+
+---
+
+## Migration 0006 (NOT yet applied)
+
+[`0006_purchases_bank_al_etihad.sql`](../database/dsql/0006_purchases_bank_al_etihad.sql) adds the two checkout-binding columns and moves the provider default:
+
+- `app.purchases.checkout_jwk JSONB` — the per-checkout public key the result JWT is verified against
+- `app.purchases.checkout_consumed_at TIMESTAMPTZ` — the `NULL -> NOW()` guard that makes a binding redeemable once
+- `purchases.provider` default `hyperpay` -> `bank_al_etihad`
+
+**This migration has not been applied to any cluster.** Without it, `checkout-session` fails when it tries to persist the JWK, so **apply it before the first live checkout**.
+
+Apply through the DSQL applier (it splits the file, runs one DDL statement per transaction, and records `schema_migrations`):
+
+```bash
+export DSQL_ENDPOINT="$(aws cloudformation describe-stacks \
+  --stack-name StreamMyCourse-Dsql-prod --region eu-west-1 \
+  --query "Stacks[0].Outputs[?OutputKey=='Endpoint'].OutputValue" --output text)"
+
+export PYTHONPATH="$PWD/infrastructure/lambda/catalog:${PYTHONPATH:-}"
+python scripts/apply-dsql-schema.py \
+  --host "$DSQL_ENDPOINT" \
+  --iam-role-arn "arn:aws:iam::<account>:role/StreamMyCourse-CatalogLambdaRole-prod" \
+  --iam-role-arn "arn:aws:iam::<account>:role/StreamMyCourse-Auth-prod-UserProfileSyncLambdaRole" \
+  --iam-role-arn "arn:aws:iam::<account>:role/StreamMyCourse-BillingFulfillmentRole-prod"
+```
+
+The applier is idempotent (`ALTER … IF NOT EXISTS`, `ON CONFLICT DO NOTHING`), and the Deploy workflow's `apply-dsql-schema` job runs it on every prod deploy. Confirm afterwards:
+
+```sql
+SELECT version FROM app.schema_migrations WHERE version = '0006';
+```
+
+`app.purchases` was empty when the migration was written (pre-launch, no customer data), so no backfill is needed.
+
+---
+
+## Verifying a checkout end-to-end
+
+1. **Session.** Signed-in `POST /billing/checkout-session` with `{ "productType": "course"|"bundle", "courseId"? }`. Expect **200** with `checkoutId` (the capture-context token), `sdkUrl`, `integrity`, `shopperResultUrl`, `purchaseId`, `amountMinor`, `currency: "JOD"`.
+2. **Binding persisted.** CloudWatch `/aws/lambda/StreamMyCourse-BillingEdge-prod` shows `checkout_session_created requestId=… purchase_id=… checkout_id_prefix=…`. A `checkout_session_missing_jwk` or `checkout_binding_persist_failed` line means the reservation was rolled back and the student saw `503`.
+3. **SDK.** The SPA injects `sdkUrl` with the server-supplied SRI hash, runs `Accept(checkoutId).unifiedPayments().show()`, then `up.complete(transientToken)` and posts the result.
+4. **Completion.** `POST /billing/checkout-complete` `{ purchaseId, resultJwt }`. Expect **200** `{"status":"paid"}` (or `"failed"` for an authentic decline) and a `checkout_complete_verified` log line with `provider_event_id=bank_al_etihad:{tranRef}:{status}`.
+5. **Queue.** `purchase.paid|failed` lands on `StreamMyCourse-BillingFulfillment-prod`; the worker wakes within about a minute.
+6. **Fulfillment.** `app.purchases` moves `pending` -> `paid`; playback returns **200**. `GET /billing/purchases` and `/billing/result` (which polls `POST /billing/checkout-status`) both reflect it.
+
+Useful DSQL checks:
+
+```sql
+SELECT id, status, provider, amount_minor, currency,
+       checkout_consumed_at IS NOT NULL AS consumed
+FROM app.purchases
+WHERE id = '<purchase-id>';
+```
+
+`checkout_jwk` is the only durable copy of the checkout key — if it is `NULL` after a session was created, that checkout can never be completed and the student must start a new one.
+
+---
+
+## Troubleshooting
+
+| Symptom | Cause | Fix |
+|---------|-------|-----|
+| **503 `billing_unconfigured`** on `checkout-session` | Missing token, base URL, capture path, `CATALOG_LAMBDA_ARN`, or `BILLING_SHOPPER_RESULT_URL`; or the acquirer rejected the capture context | Check the Lambda env, then `aws secretsmanager get-secret-value --secret-id streammycourse/bank-al-etihad/prod --query SecretString`. A rejected capture context is logged as `capture context was rejected by the acquirer`. |
+| **503 `billing_unconfigured`** on `checkout-complete` | `checkout_jwk` is `NULL` (binding never persisted), or the purchase row has no amount/currency | Verify migration **0006** is applied and that `checkout-session` logged `checkout_session_created` for this purchase. |
+| **400 `invalid_result_token`** | Signature, `exp`, `iss`, amount, currency, or token shape failed. All rejections look identical by design so the token leaks nothing. | Confirm the token came from the **same** checkout (a token from purchase A never verifies against B), that the purchase amount/currency match the price, and that the browser clock is not far ahead. `checkout_complete_invalid_token` in the logs marks the attempt. |
+| **409 `already_completed`** | The binding was already consumed — a replay, a double submit, or a lost race | Expected on retry. The purchase is already settled server-side; `/billing/result` shows the real state. Do not try to force a second completion. |
+| **500 `enqueue_failed`** | Verification succeeded and the binding was consumed, but the SQS send failed | **Not retryable from the browser** (a retry reports 409). Replay the event from the `checkout_complete_enqueue_failed` log line, which carries `event_type` and `provider_event_id`. |
+| **Checkout returns 200 but no session** | The wrapper answers **HTTP 200 even on errors**, with `{"code":1,...}` in the body | Branch on `code`, never on HTTP status. The adapter already raises `BillingUnconfiguredError` when `code is not None and code != 0`. |
+| **409 `already_owned`** / **409 `checkout_in_progress`** | Student already owns the product, or a pending checkout row exists | Expected precheck outcomes; the second clears once the first row settles or expires. |
+| **Purchase stuck `pending`** | Shopper closed the tab before `checkout-complete` | No push reconciliation at launch. Confirm the payment in the bank's back office, then settle manually or ask the student to retry — the old binding stays unconsumed. |
 
 ---
 
 ## Mock provider (`PAYMENT_PROVIDER=mock`)
 
-**Invariant:** No outbound OPPWA HTTP; checkout returns fixed **`checkoutId`** `MOCK-HP-CHECKOUT` and mock widget URL.
+**Invariant:** no outbound acquirer HTTP. `create_checkout` returns a fixed session (`checkoutId` `MOCK-CHECKOUT`, a `.invalid` SDK URL, a shape-only JWK), and `complete_checkout` always reports `paid` for the amount it was asked to verify — it never checks a signature.
+
+This is what integration tests rely on: [`helpers/billing_access.py`](../../tests/integration/helpers/billing_access.py) posts the fake token `mock-result-token` to `checkout-complete`, and every helper **skips** (never fails) when the edge is on the live provider.
 
 | Check | Where |
-|-------|--------|
-| Deploy var | GitHub Environment **`PAYMENT_PROVIDER`** = `mock` (pre-go-live) |
-| Runtime | Lambda **`StreamMyCourse-BillingEdge-prod`** env **`PAYMENT_PROVIDER`** |
+|-------|-------|
+| Deploy var | GitHub Environment **`PAYMENT_PROVIDER`** |
+| Runtime | Lambda **`StreamMyCourse-BillingEdge-prod`** env `PAYMENT_PROVIDER` |
 
 ```bash
 aws lambda get-function-configuration \
   --function-name "StreamMyCourse-BillingEdge-prod" \
   --query 'Environment.Variables.PAYMENT_PROVIDER' --output text
 ```
-
-Encrypted webhooks still require **`HYPERPAY_WEBHOOK_SECRET`** (or SM `webhook_secret`) even in mock mode.
-
----
-
-## Student checkout flow (support)
-
-1. Signed-in **`POST /billing/checkout-session`** `{ "productType": "course"|"bundle", "courseId"? }`.
-2. Response includes **`checkoutId`**, **`widgetScriptUrl`**, **`integrity`**, **`shopperResultUrl`**, **`amountMinor`**, **`currency": "JOD"`**.
-3. Student pays in embedded widget; browser returns to **`/billing/result?id=<checkoutId>`**.
-4. SPA polls **`GET /billing/purchases`** until the pending row is **`paid`** (HyperPay **`POST /webhooks/payments/hyperpay`** → SQS → fulfillment). Do not use HyperPay **`GET /payment`** from the browser.
-5. HyperPay **`POST /webhooks/payments/hyperpay`** → SQS → fulfillment marks **`purchases`** `paid`.
-
-Missing purchase → playback **403** `purchase_required`.
 
 ---
 
@@ -144,15 +191,15 @@ Missing purchase → playback **403** `purchase_required`.
 | DLQ alarm | `StreamMyCourse-BillingFulfillment-DLQ-{env}-Visible` |
 | SNS (DLQ + edge errors) | `StreamMyCourse-BillingFulfillment-Alerts-{env}` |
 
-**Alarm:** `ApproximateNumberOfMessagesVisible` on the DLQ **> 0** (5‑minute period) → SNS topic shared with billing edge error alarm.
+**Alarm:** `ApproximateNumberOfMessagesVisible` on the DLQ **> 0** (5-minute period) -> SNS topic shared with the billing edge error alarm.
 
 ### Triage steps
 
 1. **Confirm env** — stack `StreamMyCourse-Payments-{env}`, account, region.
 2. **Sample one DLQ message** — do not paste full bodies with PII into tickets.
-3. **Correlate** — CloudWatch `/aws/lambda/StreamMyCourse-BillingFulfillment-{env}` at message time; RDS errors, idempotency, bad payload.
-4. **Classify** — transient (redrive after fix) vs poison (fix parser/code first).
-5. **Student impact** — access follows **`purchases`**, not queue depth; DLQ backlog means paid webhooks may not have applied yet.
+3. **Correlate** — CloudWatch `/aws/lambda/StreamMyCourse-BillingFulfillment-{env}` at message time; DSQL errors, idempotency, bad payload.
+4. **Classify** — transient (redrive after fix) vs poison (fix parser/code first). Events are idempotent on `bank_al_etihad:{tranRef|purchaseId}:{status}`, so a safe redrive collapses duplicates.
+5. **Student impact** — access follows `purchases`, not queue depth; a DLQ backlog means verified payments have not been applied yet.
 
 Optional stack param **`BillingFulfillmentAlertEmail`** subscribes SNS at deploy.
 
@@ -164,19 +211,31 @@ Optional stack param **`BillingFulfillmentAlertEmail`** subscribes SNS at deploy
 |----------|----------------|
 | Alarm | `StreamMyCourse-BillingEdge-{env}-Errors` |
 | Metric | Lambda **`Errors`** · **`StreamMyCourse-BillingEdge-{env}`** |
-| Threshold | Sum ≥ 1 over **86400 s** |
+| Threshold | Sum >= 1 over **86400 s** |
 | Action | `StreamMyCourse-BillingFulfillment-Alerts-{env}` |
 
-**Triage:** Logs `/aws/lambda/StreamMyCourse-BillingEdge-{env}` — filter by route:
+**Triage:** logs `/aws/lambda/StreamMyCourse-BillingEdge-{env}` — filter by route:
 
-- `POST /billing/checkout-session` — catalog precheck / `billing_unconfigured`
-- `POST /webhooks/payments/hyperpay` — decrypt / parse / enqueue (activation probe without IV/tag → **200**, no enqueue)
+- `POST /billing/checkout-session` — catalog precheck, capture context, `billing.checkout_binding persist`
+- `POST /billing/checkout-complete` — binding load, JWT verification, consume, SQS enqueue
+- `POST /billing/checkout-status` — catalog-only status read
+
+Note that verification failures are **not** Lambda errors: an untrusted token returns `400` with a `checkout_complete_invalid_token` warning, so it does not trip this alarm.
 
 ---
 
-## Legal page URLs (merchant / HyperPay profile)
+## What is not covered yet
 
-Paste into HyperPay or merchant **terms** / **privacy** fields after student SPA is live:
+- **Webhooks.** No inbound notification route exists; CyberSource webhooks require **message-level encryption** keys provisioned by the bank, which the merchant does not have. A browser that never returns leaves the purchase `pending`.
+- **`refresh-payment-status`.** Needs CyberSource **REST API keys** (separate from the capture-context key), so `checkout-status` never calls the acquirer.
+- **Refunds and voids.** Not auto-reconciled. The fulfillment worker still understands `purchase.revoked`, but nothing emits it for Bank al Etihad — a refund in the bank portal does **not** revoke access; revoke manually and record why.
+- **Replay of a lost enqueue.** `500 enqueue_failed` must be replayed by an operator from CloudWatch; the binding is already consumed.
+
+---
+
+## Legal page URLs (merchant profile)
+
+Paste into the bank's merchant **terms** / **privacy** fields after the student SPA is live:
 
 | Env | Terms | Privacy |
 |-----|-------|---------|
@@ -186,21 +245,13 @@ Teachers copy from **Payment setup** (`/settings/payments`) if preferred.
 
 ---
 
-## Go-live checklist (follow HyperPay email order)
+## Go-live checklist
 
-**Phase 1 — COPYandPAY (Zaid test credentials)**
-
-1. **GitHub `prod` secrets:** `HYPERPAY_ACCESS_TOKEN`, `HYPERPAY_ENTITY_ID` only; `ensure-hyperpay-secret.sh` → SM **`streammycourse/hyperpay/prod`** (`api_host`: `eu-test.oppwa.com`).
-2. **`PAYMENT_PROVIDER=hyperpay`**; redeploy payments + API stacks.
-3. **Smoke:** student checkout → widget on `eu-test.oppwa.com` → return URL → webhook marks purchase **`paid`** → playback **200** (test cards from runbook).
-
-**Phase 2 — Webhooks (only after HyperPay Administration → Webhooks)**
-
-4. Configure URL `https://<api-endpoint>/<stage>/webhooks/payments/hyperpay` and **their** 64-hex secret in back office; copy the same secret into SM `webhook_secret` / `HYPERPAY_WEBHOOK_SECRET`, redeploy edge.
-5. **Email Zaid** if they must activate the webhook on their side.
-
-**Ops**
-
+1. **Migration:** apply **0006** to `StreamMyCourse-Dsql-prod` (see above) and confirm `schema_migrations` has `0006`.
+2. **GitHub `prod` secrets:** `BANK_ALETIHAD_AUTH_TOKEN`, `BANK_ALETIHAD_BASE_URL`, `BANK_ALETIHAD_CAPTURE_PATH` (optional `BANK_ALETIHAD_SECRET_ARN`). Delete all `HYPERPAY_*`.
+3. **Secret:** [`ensure-bank-al-etihad-secret.sh`](../../scripts/ensure-bank-al-etihad-secret.sh) creates/updates `streammycourse/bank-al-etihad/prod`.
+4. **Provider:** `PAYMENT_PROVIDER=bank_al_etihad`; redeploy payments + API stacks.
+5. **Smoke:** student checkout -> SDK form -> `checkout-complete` returns `paid` -> purchase `paid` -> playback **200**.
 6. **Alarms:** SNS on `StreamMyCourse-BillingFulfillment-Alerts-prod`.
 
 ---

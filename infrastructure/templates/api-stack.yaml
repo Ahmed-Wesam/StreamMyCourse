@@ -1073,6 +1073,16 @@ Resources:
       ParentId: !Ref BillingResource
       PathPart: checkout-status
 
+  # API Gateway Resource: /billing/checkout-complete
+  # Bank al Etihad returns the shopper to the SPA, which POSTs the result JWT here.
+  BillingCheckoutCompleteResource:
+    Type: AWS::ApiGateway::Resource
+    Condition: HasBillingEdgeLambdaArn
+    Properties:
+      RestApiId: !Ref CatalogApi
+      ParentId: !Ref BillingResource
+      PathPart: checkout-complete
+
   # API Gateway Resource: /billing/bundle (RS-5 public list price + teacher PATCH)
   BillingBundleResource:
     Type: AWS::ApiGateway::Resource
@@ -1111,7 +1121,7 @@ Resources:
       ParentId: !Ref BillingCoursesCourseIdResource
       PathPart: price
 
-  # API Gateway Resource: /webhooks (catalog + billing IPN)
+  # API Gateway Resource: /webhooks (catalog + video provider callbacks)
   WebhooksResource:
     Type: AWS::ApiGateway::Resource
     Properties:
@@ -1135,23 +1145,8 @@ Resources:
       ParentId: !Ref WebhooksKinescopeResource
       PathPart: drm-auth
 
-  # API Gateway Resource: /webhooks/payments
-  WebhooksPaymentsResource:
-    Type: AWS::ApiGateway::Resource
-    Condition: HasBillingEdgeLambdaArn
-    Properties:
-      RestApiId: !Ref CatalogApi
-      ParentId: !Ref WebhooksResource
-      PathPart: payments
-
-  # API Gateway Resource: /webhooks/payments/hyperpay
-  WebhooksHyperpayResource:
-    Type: AWS::ApiGateway::Resource
-    Condition: HasBillingEdgeLambdaArn
-    Properties:
-      RestApiId: !Ref CatalogApi
-      ParentId: !Ref WebhooksPaymentsResource
-      PathPart: hyperpay
+  # Bank al Etihad checkout completion is shopper-initiated (POST /billing/checkout-complete
+  # with the result JWT), so there is no acquirer webhook route under /webhooks.
 
   # Lambda Permission for API Gateway
   CatalogLambdaApiPermission:
@@ -2349,6 +2344,39 @@ Resources:
         Type: AWS_PROXY
         Uri: !Sub 'arn:aws:apigateway:${AWS::Region}:lambda:path/2015-03-31/functions/${BillingEdgeLambdaArn}/invocations'
 
+  # API Gateway Method: POST /billing/checkout-complete
+  # Authenticated shopper (Cognito ID token) submits the Bank al Etihad result JWT;
+  # the edge verifies the RS256 signature and enqueues the purchase outcome.
+  # AuthorizationType must be COGNITO_USER_POOLS: API Gateway rejects CUSTOM with a
+  # COGNITO_USER_POOLS authorizer ("Invalid authorizer ID specified").
+  BillingCheckoutCompletePostMethod:
+    Type: AWS::ApiGateway::Method
+    Condition: HasBillingEdgeLambdaArn
+    Properties:
+      RestApiId: !Ref CatalogApi
+      ResourceId: !Ref BillingCheckoutCompleteResource
+      HttpMethod: POST
+      AuthorizationType: COGNITO_USER_POOLS
+      AuthorizerId: !Ref CatalogApiTokenAuthorizer
+      Integration:
+        IntegrationHttpMethod: POST
+        Type: AWS_PROXY
+        Uri: !Sub 'arn:aws:apigateway:${AWS::Region}:lambda:path/2015-03-31/functions/${BillingEdgeLambdaArn}/invocations'
+
+  # API Gateway Method: OPTIONS /billing/checkout-complete (CORS preflight)
+  BillingCheckoutCompleteOptionsMethod:
+    Type: AWS::ApiGateway::Method
+    Condition: HasBillingEdgeLambdaArn
+    Properties:
+      RestApiId: !Ref CatalogApi
+      ResourceId: !Ref BillingCheckoutCompleteResource
+      HttpMethod: OPTIONS
+      AuthorizationType: NONE
+      Integration:
+        IntegrationHttpMethod: POST
+        Type: AWS_PROXY
+        Uri: !Sub 'arn:aws:apigateway:${AWS::Region}:lambda:path/2015-03-31/functions/${BillingEdgeLambdaArn}/invocations'
+
   # API Gateway Method: GET /billing/bundle (public list price)
   BillingBundleGetMethod:
     Type: AWS::ApiGateway::Method
@@ -2436,20 +2464,6 @@ Resources:
         IntegrationHttpMethod: POST
         Type: AWS_PROXY
         Uri: !Sub 'arn:aws:apigateway:${AWS::Region}:lambda:path/2015-03-31/functions/${CatalogLambda.Arn}/invocations'
-
-  # API Gateway Method: POST /webhooks/payments/hyperpay (encrypted webhook — no authorizer)
-  WebhooksHyperpayPostMethod:
-    Type: AWS::ApiGateway::Method
-    Condition: HasBillingEdgeLambdaArn
-    Properties:
-      RestApiId: !Ref CatalogApi
-      ResourceId: !Ref WebhooksHyperpayResource
-      HttpMethod: POST
-      AuthorizationType: NONE
-      Integration:
-        IntegrationHttpMethod: POST
-        Type: AWS_PROXY
-        Uri: !Sub 'arn:aws:apigateway:${AWS::Region}:lambda:path/2015-03-31/functions/${BillingEdgeLambdaArn}/invocations'
 
   # API Gateway Method: POST /webhooks/kinescope (public — Kinescope transcoding status)
   WebhooksKinescopePostMethod:
@@ -3617,6 +3631,7 @@ Resources:
       RestApiId: !Ref CatalogApi
       Description: !Sub 'catalog-${LambdaCodeS3Key}'
 
+  # API Gateway Deployment (v47): retained snapshot (billing/catalog routes).
   CatalogApiDeploymentV47:
     Type: AWS::ApiGateway::Deployment
     DependsOn:
@@ -3772,12 +3787,353 @@ Resources:
       RestApiId: !Ref CatalogApi
       Description: !Sub 'catalog-${LambdaCodeS3Key}-billing-catalog-v47'
 
+  # API Gateway Deployment (v48): adds POST/OPTIONS /billing/checkout-complete.
+  #
+  # Two deployments exist because DependsOn is static per resource and CloudFormation
+  # rejects a DependsOn target whose Condition is false
+  # ("Template format error: Unresolved resource dependencies [...]"). Dev deploys this
+  # stack without a billing edge ARN, so the conditional methods cannot be named in a
+  # shared DependsOn list. Metadata does NOT create a dependency, so it cannot be used to
+  # order these either.
+  #
+  #   CatalogApiDeploymentV48        - unconditional, waits on every always-present resource
+  #   CatalogApiDeploymentV48Billing - Condition: HasBillingEdgeLambdaArn, waits on the six
+  #                                    billing methods (all exist when the condition is true)
+  #
+  # The stage picks the billing deployment when the edge exists, so the checkout routes are
+  # always part of the snapshot the stage is bound to.
+  CatalogApiDeploymentV48:
+    Type: AWS::ApiGateway::Deployment
+    DependsOn:
+      - CatalogLambdaApiPermission
+      - CatalogApiTokenAuthorizer
+      - CatalogApiPublicReadAuthorizer
+      - CoursesGetMethod
+      - CoursesPostMethod
+      - CoursesOptionsMethod
+      - CoursesMineGetMethod
+      - CoursesMineOptionsMethod
+      - CourseIdGetMethod
+      - CourseEnrollPostMethod
+      - CourseEnrollOptionsMethod
+      - CourseIdPutMethod
+      - CourseIdDeleteMethod
+      - CourseIdOptionsMethod
+      - CoursePublishPutMethod
+      - CoursePublishOptionsMethod
+      - CourseThumbnailReadyPutMethod
+      - CourseThumbnailReadyOptionsMethod
+      - LessonsGetMethod
+      - LessonsPostMethod
+      - LessonsOptionsMethod
+      - LessonIdPutMethod
+      - LessonIdDeleteMethod
+      - LessonIdOptionsMethod
+      - LessonVideoReadyPutMethod
+      - LessonVideoReadyOptionsMethod
+      - PlaybackGetMethod
+      - PlaybackOptionsMethod
+      - UploadUrlPostMethod
+      - UploadUrlOptionsMethod
+      - ContactPostMethod
+      - ContactOptionsMethod
+      - UsersMeGetMethod
+      - UsersMePatchMethod
+      - UsersMeOptionsMethod
+      - CourseProgressGetMethod
+      - CourseProgressOptionsMethod
+      - LessonProgressPutMethod
+      - LessonProgressOptionsMethod
+      - LessonFilesGetMethod
+      - LessonFilesPostMethod
+      - LessonFilesOptionsMethod
+      - LessonFileIdDeleteMethod
+      - LessonFileIdOptionsMethod
+      - LessonFileCompletePutMethod
+      - LessonFileCompleteOptionsMethod
+      - LessonFileUrlGetMethod
+      - LessonFileUrlOptionsMethod
+      - LessonNotesGetMethod
+      - LessonNotesPostMethod
+      - LessonNotesOptionsMethod
+      - LessonNoteIdPatchMethod
+      - LessonNoteIdDeleteMethod
+      - LessonNoteIdOptionsMethod
+      - CourseModulesGetMethod
+      - CourseModulesPostMethod
+      - CourseModulesOptionsMethod
+      - CourseModuleIdDeleteMethod
+      - CourseModuleIdOptionsMethod
+      - CourseQuestionBanksPostMethod
+      - CourseQuestionBanksGetMethod
+      - CourseQuestionBanksOptionsMethod
+      - CourseQuestionBankIdPatchMethod
+      - CourseQuestionBankIdOptionsMethod
+      - CourseModuleQuizzesGetMethod
+      - CourseModuleQuizzesOptionsMethod
+      - CourseQuestionBankPublishPostMethod
+      - CourseQuestionBankPublishOptionsMethod
+      - CourseQuestionBankQuestionsPostMethod
+      - CourseQuestionBankQuestionsGetMethod
+      - CourseQuestionBankQuestionsOptionsMethod
+      - CourseQuestionBankQuestionIdPatchMethod
+      - CourseQuestionBankQuestionIdDeleteMethod
+      - CourseQuestionBankQuestionIdOptionsMethod
+      - CourseModuleQuizPatchMethod
+      - CourseModuleQuizPostMethod
+      - CourseModuleQuizOptionsMethod
+      - CourseModuleQuizSubmitPostMethod
+      - CourseModuleQuizSubmitOptionsMethod
+      - CourseModuleQuizAttemptsGetMethod
+      - CourseModuleQuizAttemptsOptionsMethod
+      - CourseModuleQuizStartPostMethod
+      - CourseModuleQuizStartOptionsMethod
+      - WebhooksKinescopePostMethod
+      - WebhooksKinescopeOptionsMethod
+      - WebhooksKinescopeDrmAuthPostMethod
+      - WebhooksKinescopeDrmAuthOptionsMethod
+      - CourseAssignmentsGetMethod
+      - CourseAssignmentsPostMethod
+      - CourseAssignmentsOptionsMethod
+      - CourseAssignmentIdGetMethod
+      - CourseAssignmentIdPatchMethod
+      - CourseAssignmentIdDeleteMethod
+      - CourseAssignmentIdOptionsMethod
+      - CourseAssignmentImagesPostMethod
+      - CourseAssignmentImagesOptionsMethod
+      - CourseAssignmentImageCompletePostMethod
+      - CourseAssignmentImageCompleteOptionsMethod
+      - CourseAssignmentImageUrlGetMethod
+      - CourseAssignmentImageUrlOptionsMethod
+      - CourseAssignmentSubmissionsGetMethod
+      - CourseAssignmentSubmissionsPostMethod
+      - CourseAssignmentSubmissionsOptionsMethod
+      - CourseAssignmentSubmissionIdGetMethod
+      - CourseAssignmentSubmissionIdOptionsMethod
+      - CourseAssignmentSubmissionFilesPostMethod
+      - CourseAssignmentSubmissionFilesOptionsMethod
+      - CourseAssignmentSubmissionFileCompletePostMethod
+      - CourseAssignmentSubmissionFileCompleteOptionsMethod
+      - CourseAssignmentSubmissionFileUrlGetMethod
+      - CourseAssignmentSubmissionFileUrlOptionsMethod
+      - CourseAssignmentSubmitPostMethod
+      - CourseAssignmentSubmitOptionsMethod
+      - CourseAssignmentGradePostMethod
+      - CourseAssignmentGradeOptionsMethod
+      - MeCertificatesGetMethod
+      - MeCertificatesOptionsMethod
+      - CertificatesCredentialIdGetMethod
+      - CertificatesCredentialIdOptionsMethod
+      - CourseCertificatesGetMethod
+      - CourseCertificatesOptionsMethod
+      - CourseCertificateRevokePostMethod
+      - CourseCertificateRevokeOptionsMethod
+      - ResearchTeamRequirementsGetMethod
+      - ResearchTeamRequirementsOptionsMethod
+      - ResearchTeamApplicationsGetMethod
+      - ResearchTeamApplicationsOptionsMethod
+      - ResearchTeamApplicationIdGetMethod
+      - ResearchTeamApplicationIdPatchMethod
+      - ResearchTeamApplicationIdOptionsMethod
+      - ResearchTeamAllowReapplyPostMethod
+      - ResearchTeamAllowReapplyOptionsMethod
+      - MeResearchTeamGetMethod
+      - MeResearchTeamOptionsMethod
+      - MeResearchTeamApplicationsPostMethod
+      - MeResearchTeamApplicationsOptionsMethod
+      - CourseResearchTeamRequirementPutMethod
+      - CourseResearchTeamRequirementGetMethod
+      - CourseResearchTeamRequirementOptionsMethod
+      - BillingBundleGetMethod
+      - BillingBundleOptionsMethod
+      - BillingBundlePatchMethod
+      - BillingPurchasesGetMethod
+      - BillingPurchasesOptionsMethod
+      - BillingCoursesCourseIdPricePatchMethod
+      - BillingCoursesCourseIdPriceOptionsMethod
+      - MeActivityGetMethod
+      - MeActivityOptionsMethod
+    Properties:
+      RestApiId: !Ref CatalogApi
+      Description: !Sub 'catalog-${LambdaCodeS3Key}-billing-catalog-v48'
+
+  # Conditional companion deployment: only exists when the billing edge Lambda ARN is set,
+  # so every target below is guaranteed to exist when CloudFormation evaluates DependsOn.
+  # Conditional companion deployment: only exists when the billing edge Lambda ARN is set.
+  # Its DependsOn is the unconditional list plus the six edge-gated billing methods, so the
+  # snapshot it captures contains every route. Naming the conditional methods here is legal
+  # because this deployment is created only when that same condition is true.
+  CatalogApiDeploymentV48Billing:
+    Type: AWS::ApiGateway::Deployment
+    Condition: HasBillingEdgeLambdaArn
+    DependsOn:
+      - CatalogLambdaApiPermission
+      - CatalogApiTokenAuthorizer
+      - CatalogApiPublicReadAuthorizer
+      - CoursesGetMethod
+      - CoursesPostMethod
+      - CoursesOptionsMethod
+      - CoursesMineGetMethod
+      - CoursesMineOptionsMethod
+      - CourseIdGetMethod
+      - CourseEnrollPostMethod
+      - CourseEnrollOptionsMethod
+      - CourseIdPutMethod
+      - CourseIdDeleteMethod
+      - CourseIdOptionsMethod
+      - CoursePublishPutMethod
+      - CoursePublishOptionsMethod
+      - CourseThumbnailReadyPutMethod
+      - CourseThumbnailReadyOptionsMethod
+      - LessonsGetMethod
+      - LessonsPostMethod
+      - LessonsOptionsMethod
+      - LessonIdPutMethod
+      - LessonIdDeleteMethod
+      - LessonIdOptionsMethod
+      - LessonVideoReadyPutMethod
+      - LessonVideoReadyOptionsMethod
+      - PlaybackGetMethod
+      - PlaybackOptionsMethod
+      - UploadUrlPostMethod
+      - UploadUrlOptionsMethod
+      - ContactPostMethod
+      - ContactOptionsMethod
+      - UsersMeGetMethod
+      - UsersMePatchMethod
+      - UsersMeOptionsMethod
+      - CourseProgressGetMethod
+      - CourseProgressOptionsMethod
+      - LessonProgressPutMethod
+      - LessonProgressOptionsMethod
+      - LessonFilesGetMethod
+      - LessonFilesPostMethod
+      - LessonFilesOptionsMethod
+      - LessonFileIdDeleteMethod
+      - LessonFileIdOptionsMethod
+      - LessonFileCompletePutMethod
+      - LessonFileCompleteOptionsMethod
+      - LessonFileUrlGetMethod
+      - LessonFileUrlOptionsMethod
+      - LessonNotesGetMethod
+      - LessonNotesPostMethod
+      - LessonNotesOptionsMethod
+      - LessonNoteIdPatchMethod
+      - LessonNoteIdDeleteMethod
+      - LessonNoteIdOptionsMethod
+      - CourseModulesGetMethod
+      - CourseModulesPostMethod
+      - CourseModulesOptionsMethod
+      - CourseModuleIdDeleteMethod
+      - CourseModuleIdOptionsMethod
+      - CourseQuestionBanksPostMethod
+      - CourseQuestionBanksGetMethod
+      - CourseQuestionBanksOptionsMethod
+      - CourseQuestionBankIdPatchMethod
+      - CourseQuestionBankIdOptionsMethod
+      - CourseModuleQuizzesGetMethod
+      - CourseModuleQuizzesOptionsMethod
+      - CourseQuestionBankPublishPostMethod
+      - CourseQuestionBankPublishOptionsMethod
+      - CourseQuestionBankQuestionsPostMethod
+      - CourseQuestionBankQuestionsGetMethod
+      - CourseQuestionBankQuestionsOptionsMethod
+      - CourseQuestionBankQuestionIdPatchMethod
+      - CourseQuestionBankQuestionIdDeleteMethod
+      - CourseQuestionBankQuestionIdOptionsMethod
+      - CourseModuleQuizPatchMethod
+      - CourseModuleQuizPostMethod
+      - CourseModuleQuizOptionsMethod
+      - CourseModuleQuizSubmitPostMethod
+      - CourseModuleQuizSubmitOptionsMethod
+      - CourseModuleQuizAttemptsGetMethod
+      - CourseModuleQuizAttemptsOptionsMethod
+      - CourseModuleQuizStartPostMethod
+      - CourseModuleQuizStartOptionsMethod
+      - WebhooksKinescopePostMethod
+      - WebhooksKinescopeOptionsMethod
+      - WebhooksKinescopeDrmAuthPostMethod
+      - WebhooksKinescopeDrmAuthOptionsMethod
+      - CourseAssignmentsGetMethod
+      - CourseAssignmentsPostMethod
+      - CourseAssignmentsOptionsMethod
+      - CourseAssignmentIdGetMethod
+      - CourseAssignmentIdPatchMethod
+      - CourseAssignmentIdDeleteMethod
+      - CourseAssignmentIdOptionsMethod
+      - CourseAssignmentImagesPostMethod
+      - CourseAssignmentImagesOptionsMethod
+      - CourseAssignmentImageCompletePostMethod
+      - CourseAssignmentImageCompleteOptionsMethod
+      - CourseAssignmentImageUrlGetMethod
+      - CourseAssignmentImageUrlOptionsMethod
+      - CourseAssignmentSubmissionsGetMethod
+      - CourseAssignmentSubmissionsPostMethod
+      - CourseAssignmentSubmissionsOptionsMethod
+      - CourseAssignmentSubmissionIdGetMethod
+      - CourseAssignmentSubmissionIdOptionsMethod
+      - CourseAssignmentSubmissionFilesPostMethod
+      - CourseAssignmentSubmissionFilesOptionsMethod
+      - CourseAssignmentSubmissionFileCompletePostMethod
+      - CourseAssignmentSubmissionFileCompleteOptionsMethod
+      - CourseAssignmentSubmissionFileUrlGetMethod
+      - CourseAssignmentSubmissionFileUrlOptionsMethod
+      - CourseAssignmentSubmitPostMethod
+      - CourseAssignmentSubmitOptionsMethod
+      - CourseAssignmentGradePostMethod
+      - CourseAssignmentGradeOptionsMethod
+      - MeCertificatesGetMethod
+      - MeCertificatesOptionsMethod
+      - CertificatesCredentialIdGetMethod
+      - CertificatesCredentialIdOptionsMethod
+      - CourseCertificatesGetMethod
+      - CourseCertificatesOptionsMethod
+      - CourseCertificateRevokePostMethod
+      - CourseCertificateRevokeOptionsMethod
+      - ResearchTeamRequirementsGetMethod
+      - ResearchTeamRequirementsOptionsMethod
+      - ResearchTeamApplicationsGetMethod
+      - ResearchTeamApplicationsOptionsMethod
+      - ResearchTeamApplicationIdGetMethod
+      - ResearchTeamApplicationIdPatchMethod
+      - ResearchTeamApplicationIdOptionsMethod
+      - ResearchTeamAllowReapplyPostMethod
+      - ResearchTeamAllowReapplyOptionsMethod
+      - MeResearchTeamGetMethod
+      - MeResearchTeamOptionsMethod
+      - MeResearchTeamApplicationsPostMethod
+      - MeResearchTeamApplicationsOptionsMethod
+      - CourseResearchTeamRequirementPutMethod
+      - CourseResearchTeamRequirementGetMethod
+      - CourseResearchTeamRequirementOptionsMethod
+      - BillingBundleGetMethod
+      - BillingBundleOptionsMethod
+      - BillingBundlePatchMethod
+      - BillingPurchasesGetMethod
+      - BillingPurchasesOptionsMethod
+      - BillingCoursesCourseIdPricePatchMethod
+      - BillingCoursesCourseIdPriceOptionsMethod
+      - MeActivityGetMethod
+      - MeActivityOptionsMethod
+      - BillingCheckoutSessionPostMethod
+      - BillingCheckoutSessionOptionsMethod
+      - BillingCheckoutStatusPostMethod
+      - BillingCheckoutStatusOptionsMethod
+      - BillingCheckoutCompletePostMethod
+      - BillingCheckoutCompleteOptionsMethod
+    Properties:
+      RestApiId: !Ref CatalogApi
+      Description: !Sub 'catalog-${LambdaCodeS3Key}-billing-edge-v48'
+
   # API Gateway Stage
   CatalogApiStage:
     Type: AWS::ApiGateway::Stage
     Properties:
       RestApiId: !Ref CatalogApi
-      DeploymentId: !Ref CatalogApiDeploymentV47
+      DeploymentId: !If
+        - HasBillingEdgeLambdaArn
+        - !Ref CatalogApiDeploymentV48Billing
+        - !Ref CatalogApiDeploymentV48
       StageName: !Ref Environment
       Description: !Sub '${Environment} stage for Catalog API'
       MethodSettings:
@@ -3788,10 +4144,6 @@ Resources:
           ThrottlingRateLimit: 50
           ThrottlingBurstLimit: 100
         - ResourcePath: '/webhooks/kinescope/drm-auth'
-          HttpMethod: 'POST'
-          ThrottlingRateLimit: 50
-          ThrottlingBurstLimit: 100
-        - ResourcePath: '/webhooks/payments/hyperpay'
           HttpMethod: 'POST'
           ThrottlingRateLimit: 50
           ThrottlingBurstLimit: 100

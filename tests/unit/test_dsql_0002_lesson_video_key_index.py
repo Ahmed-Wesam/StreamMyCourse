@@ -41,4 +41,4 @@ def test_applier_discovers_0002_after_0001() -> None:
     assert versions == sorted(versions)
     assert "0001" in versions and "0002" in versions
     assert versions.index("0001") < versions.index("0002")
-    assert paths[-1].name == "0005_dev_bundle_offer.sql"
+    assert paths[-1].name == "0006_purchases_bank_al_etihad.sql"

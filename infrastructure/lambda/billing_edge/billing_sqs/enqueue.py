@@ -9,8 +9,6 @@ import boto3
 
 from domain.events import BillingDomainEvent
 
-_PROVIDER = "hyperpay"
-
 
 class EnqueueError(Exception):
     """Raised when SQS SendMessage fails."""

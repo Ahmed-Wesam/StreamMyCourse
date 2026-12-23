@@ -1,14 +1,23 @@
-"""Payment provider adapters."""
+"""Payment provider adapters.
 
-from providers.hyperpay_adapter import BillingUnconfiguredError, HyperPayAdapter
-from providers.mock_adapter import MockHyperPayAdapter
-from providers.port import HyperPayCheckoutResult, PaymentProviderPort, SubscribeSessionResult
+Provider-neutral names are re-exported here; concrete adapters are imported from
+their own modules (``providers.bank_al_etihad_adapter``,
+``providers.mock_adapter``) so this package stays a thin facade over
+``providers.port``.
+"""
+
+from providers.port import (
+    BillingUnconfiguredError,
+    CheckoutCompletion,
+    CheckoutProduct,
+    CheckoutSessionResult,
+    PaymentProviderPort,
+)
 
 __all__ = [
     "BillingUnconfiguredError",
-    "HyperPayAdapter",
-    "HyperPayCheckoutResult",
-    "MockHyperPayAdapter",
+    "CheckoutCompletion",
+    "CheckoutProduct",
+    "CheckoutSessionResult",
     "PaymentProviderPort",
-    "SubscribeSessionResult",
 ]

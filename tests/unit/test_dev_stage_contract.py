@@ -437,6 +437,7 @@ def test_deploy_dev_workflow_forbidden_prod_artifacts() -> None:
         "deploy-transactional-mail.sh",
         "video-stack.yaml",
         "HYPERPAY",
+        "BANK_ALETIHAD",
         "ZOHO_SMTP",
         "KINESCOPE",
         "VpcConfig",

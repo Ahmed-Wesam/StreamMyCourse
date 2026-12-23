@@ -89,11 +89,8 @@ billing_handler = billing_edge_handler
 
 catalog_invoke = _load("catalog_invoke")
 edge_config = _load("edge_config")
-hyperpay_adapter_mod = _load("providers.hyperpay_adapter")
-hyperpay_adapter = hyperpay_adapter_mod
 
 BillingEdgeConfig = edge_config.BillingEdgeConfig
-HyperPayAdapter = hyperpay_adapter_mod.HyperPayAdapter
 CheckoutProduct = _load("providers.port").CheckoutProduct
 CheckoutBillingContact = _load("domain.checkout_billing").CheckoutBillingContact
 

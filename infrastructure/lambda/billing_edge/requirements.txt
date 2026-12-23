@@ -1,3 +1,4 @@
-# WS2: verify_webhook uses stdlib only (hmac/hashlib).
-# urllib3 may be added in WS6 for PayTabs HPP HTTP calls.
+# Bank al Etihad adapter: RS256 result-JWT verification needs `cryptography` only.
+# Outbound checkout HTTP uses the standard library (`urllib.request`), so no HTTP
+# client dependency is vendored into this Lambda.
 cryptography>=49.0.0,<51

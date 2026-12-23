@@ -1,10 +1,11 @@
-"""Billing / purchase access helpers for HTTPS integration tests (RS-5 / HyperPay).
+"""Billing / purchase access helpers for HTTPS integration tests (RS-5 / Bank al Etihad).
 
-Uses encrypted HyperPay webhooks on ``POST /webhooks/payments/hyperpay``.
-Never log full JWTs, ``HYPERPAY_ACCESS_TOKEN``, or webhook secret values.
-
-Set ``INTEGRATION_HYPERPAY_WEBHOOK_SECRET`` (or ``HYPERPAY_WEBHOOK_SECRET``) to the
-same 64-char hex key configured on the billing edge.
+Checkout completes through the shopper-returned result token on
+``POST /billing/checkout-complete`` — Bank al Etihad has no inbound webhook, so the
+old encrypted-callback helpers are gone. Against a ``PAYMENT_PROVIDER=mock`` edge the
+completion accepts the fake token minted here; against the live provider the call is
+rejected and every helper skips instead of failing, so these tests never grant access
+they did not earn. Never log full JWTs or acquirer credentials.
 """
 
 from __future__ import annotations
@@ -18,13 +19,11 @@ from typing import Any
 
 import httpx
 import pytest
-from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 
 from helpers.api import ApiClient
 
-_JOD_FILS_PER_MAJOR = 1000
-_DEFAULT_BUNDLE_FILS = 150_000
-_WEBHOOK_PATH = "/webhooks/payments/hyperpay"
+_CHECKOUT_COMPLETE_PATH = "/billing/checkout-complete"
+_MOCK_RESULT_JWT = "mock-result-token"
 
 
 def decode_jwt_sub(token: str) -> str:
@@ -47,28 +46,12 @@ def billing_environment() -> str:
     return os.environ.get("INTEGRATION_BILLING_ENV", "prod").strip() or "prod"
 
 
-def hyperpay_webhook_secret_hex() -> str:
-    """Webhook AES key for integration tests (never log the return value)."""
-    direct = os.environ.get("INTEGRATION_HYPERPAY_WEBHOOK_SECRET", "").strip()
-    if direct:
-        return direct
-    return os.environ.get("HYPERPAY_WEBHOOK_SECRET", "").strip()
-
-
 def billing_webhook_disabled_reason() -> str | None:
-    """Return skip reason when billing webhook tests are explicitly disabled."""
+    """Return skip reason when billing completion tests are explicitly disabled."""
     flag = os.environ.get("INTEGRATION_BILLING_WEBHOOK", "").strip().lower()
     if flag in ("0", "false", "no", "off"):
         return "INTEGRATION_BILLING_WEBHOOK disabled"
     return None
-
-
-def fils_to_hyperpay_amount(amount_minor: int) -> str:
-    """Format whole-JOD fils for HyperPay webhook ``amount`` field."""
-    if amount_minor % _JOD_FILS_PER_MAJOR != 0:
-        raise ValueError("amount_minor must be whole JOD fils")
-    major = amount_minor // _JOD_FILS_PER_MAJOR
-    return f"{major}.00"
 
 
 def build_merchant_transaction_id(
@@ -79,7 +62,7 @@ def build_merchant_transaction_id(
     product_type: str = "bundle",
     course_id: str | None = None,
 ) -> str:
-    """Build v2 purchase ``merchantTransactionId`` (HyperPay cart metadata)."""
+    """Build v2 purchase ``merchantTransactionId`` (acquirer cart metadata)."""
     env = environment or billing_environment()
     if product_type == "course":
         cid = course_id or str(uuid.uuid4())
@@ -87,96 +70,23 @@ def build_merchant_transaction_id(
     return f"v2|{env}|{user_sub}|bundle|{purchase_id}"
 
 
-def build_hyperpay_purchase_notification(
-    user_sub: str,
+def post_checkout_complete(
+    student_api: ApiClient,
     *,
-    environment: str | None = None,
-    product_type: str = "bundle",
-    course_id: str | None = None,
-    purchase_id: str | None = None,
-    amount_minor: int | None = None,
-    payment_id: str | None = None,
-    result_code: str = "000.000.000",
-) -> dict[str, Any]:
-    """Build decrypted HyperPay PAYMENT notification JSON (before AES-GCM wrap)."""
-    pid = purchase_id or str(uuid.uuid4())
-    fils = amount_minor if amount_minor is not None else _DEFAULT_BUNDLE_FILS
-    merchant_tx = build_merchant_transaction_id(
-        user_sub,
-        pid,
-        environment=environment,
-        product_type=product_type,
-        course_id=course_id,
-    )
-    pay_id = payment_id or f"MOCK-HP-PAY-{uuid.uuid4().hex[:12]}"
-    return {
-        "type": "PAYMENT",
-        "action": "CREATED",
-        "payload": {
-            "id": pay_id,
-            "paymentType": "DB",
-            "amount": fils_to_hyperpay_amount(fils),
-            "currency": "JOD",
-            "merchantTransactionId": merchant_tx,
-            "result": {"code": result_code, "description": "Transaction succeeded"},
-        },
-    }
-
-
-def encrypt_hyperpay_notification(
-    payload: dict[str, Any],
-    *,
-    webhook_secret_hex: str,
-    iv_hex: str = "000000000000000000000000",
-) -> tuple[str, str, str]:
-    """Return ``(body_hex, iv_hex, tag_hex)`` for HyperPay webhook POST."""
-    key = bytes.fromhex(webhook_secret_hex)
-    iv = bytes.fromhex(iv_hex)
-    plaintext = json.dumps(payload, separators=(",", ":")).encode("utf-8")
-    aesgcm = AESGCM(key)
-    ciphertext_with_tag = aesgcm.encrypt(iv, plaintext, None)
-    ciphertext = ciphertext_with_tag[:-16]
-    tag = ciphertext_with_tag[-16:]
-    return ciphertext.hex(), iv.hex(), tag.hex()
-
-
-def post_hyperpay_webhook(
-    api_base_url: str,
-    notification: dict[str, Any],
-    *,
-    webhook_secret_hex: str | None = None,
+    purchase_id: str,
+    result_jwt: str,
     timeout_sec: float = 30.0,
 ) -> httpx.Response:
-    """POST encrypted HyperPay webhook (no auth)."""
-    secret = (webhook_secret_hex or hyperpay_webhook_secret_hex()).strip()
-    if not secret:
-        pytest.skip(
-            "INTEGRATION_HYPERPAY_WEBHOOK_SECRET (or HYPERPAY_WEBHOOK_SECRET) not set"
-        )
-    body_hex, iv_hex, tag_hex = encrypt_hyperpay_notification(
-        notification, webhook_secret_hex=secret
+    """POST the shopper-returned result token as the authenticated student."""
+    return student_api.raw.post(
+        _CHECKOUT_COMPLETE_PATH,
+        json={"purchaseId": purchase_id, "resultJwt": result_jwt},
+        timeout=timeout_sec,
     )
-    url = f"{api_base_url.rstrip('/')}{_WEBHOOK_PATH}"
-    with httpx.Client(timeout=timeout_sec) as client:
-        return client.post(
-            url,
-            content=body_hex,
-            headers={
-                "Content-Type": "application/json",
-                "X-Initialization-Vector": iv_hex,
-                "X-Authentication-Tag": tag_hex,
-            },
-        )
-
-
-def post_hyperpay_webhook_probe(api_base_url: str, *, timeout_sec: float = 30.0) -> httpx.Response:
-    """POST ignored notification type to verify webhook decrypt without granting access."""
-    notification = {"type": "REGISTRATION", "action": "CREATED", "payload": {}}
-    return post_hyperpay_webhook(api_base_url, notification, timeout_sec=timeout_sec)
 
 
 def post_mock_purchase_paid(
-    api_base_url: str,
+    student_api: ApiClient,
     user_sub: str,
     *,
     environment: str | None = None,
@@ -186,17 +96,14 @@ def post_mock_purchase_paid(
     amount_minor: int | None = None,
     timeout_sec: float = 30.0,
 ) -> httpx.Response:
-    """POST mock purchase-paid HyperPay webhook (RS-5). Requires pending purchase row in RDS."""
-    notification = build_hyperpay_purchase_notification(
-        user_sub,
-        environment=environment,
-        product_type=product_type,
-        course_id=course_id,
-        purchase_id=purchase_id,
-        amount_minor=amount_minor,
-    )
-    return post_hyperpay_webhook(
-        api_base_url, notification, timeout_sec=timeout_sec
+    """Complete a pending purchase with the mock adapter's result token (RS-5)."""
+    _ = user_sub, environment, product_type, course_id, amount_minor
+    pid = purchase_id or str(uuid.uuid4())
+    return post_checkout_complete(
+        student_api,
+        purchase_id=pid,
+        result_jwt=_MOCK_RESULT_JWT,
+        timeout_sec=timeout_sec,
     )
 
 
@@ -305,10 +212,10 @@ def skip_if_checkout_unavailable(resp: httpx.Response) -> None:
             pytest.skip("billing not configured on API (503 billing_unconfigured)")
 
 
-def skip_if_hyperpay_webhook_unavailable(resp: httpx.Response) -> None:
-    """Skip when HyperPay webhook cannot be accepted (404/503/401/other)."""
+def skip_if_checkout_complete_unavailable(resp: httpx.Response) -> None:
+    """Skip when the completion route cannot accept the mock result token."""
     if resp.status_code == 404:
-        pytest.skip("HyperPay webhook route not deployed (404)")
+        pytest.skip("checkout-complete route not deployed (404)")
     if resp.status_code == 503:
         try:
             code = resp.json().get("code")
@@ -316,13 +223,16 @@ def skip_if_hyperpay_webhook_unavailable(resp: httpx.Response) -> None:
             code = None
         if code == "billing_unconfigured":
             pytest.skip("billing not configured on API (503 billing_unconfigured)")
-    if resp.status_code == 401:
+    if resp.status_code == 501:
+        pytest.skip("checkout not implemented for the configured provider (501)")
+    if resp.status_code in (400, 401, 403):
         pytest.skip(
-            "HyperPay webhook decrypt failed (401) — check INTEGRATION_HYPERPAY_WEBHOOK_SECRET"
+            "checkout-complete rejected the mock result token "
+            f"(HTTP {resp.status_code}); the edge is not on PAYMENT_PROVIDER=mock"
         )
     if resp.status_code != 200:
         pytest.skip(
-            f"HyperPay webhook probe failed (HTTP {resp.status_code}): {resp.text[:200]}"
+            f"checkout-complete probe failed (HTTP {resp.status_code}): {resp.text[:200]}"
         )
 
 
@@ -351,7 +261,7 @@ def _pending_bundle_purchase(
     return str(row["id"]), int(row["amountMinor"])
 
 
-# OPPWA-required billing contact (HyperPay onboarding email); integration default only.
+# Acquirer-required billing contact fields; integration default only.
 _DEFAULT_CHECKOUT_BILLING: dict[str, str] = {
     "givenName": "Integration",
     "surname": "Student",
@@ -402,8 +312,7 @@ def _assert_checkout_session_body(body: dict[str, Any]) -> None:
         pytest.fail("checkout-session 200 missing amountMinor")
 
 
-def _checkout_bundle_and_mock_webhook(
-    api_base_url: str,
+def _checkout_bundle_and_complete(
     student_api: ApiClient,
     jwt: str,
     user_sub: str,
@@ -445,15 +354,15 @@ def _checkout_bundle_and_mock_webhook(
             student_api, timeout_sec=timeout_sec
         )
 
-    webhook_resp = post_mock_purchase_paid(
-        api_base_url,
+    complete_resp = post_mock_purchase_paid(
+        student_api,
         user_sub,
         environment=environment,
         purchase_id=purchase_id,
         amount_minor=amount_minor,
         timeout_sec=timeout_sec,
     )
-    skip_if_hyperpay_webhook_unavailable(webhook_resp)
+    skip_if_checkout_complete_unavailable(complete_resp)
 
 
 def checkout_then_wait_for_access(
@@ -468,8 +377,12 @@ def checkout_then_wait_for_access(
     timeout_sec: float = 30.0,
     poll_interval_sec: float = 1.0,
 ) -> None:
-    """Mock bundle checkout → HyperPay webhook → poll playback until access is granted."""
-    _ = plan_id
+    """Mock bundle checkout → completion → poll playback until access is granted.
+
+    ``api_base_url`` is kept in the signature for callers that pass it; completion now
+    travels through the authenticated ``student_api`` client.
+    """
+    _ = plan_id, api_base_url
     skip_if_billing_webhook_unavailable()
 
     user_sub = decode_jwt_sub(jwt)
@@ -477,8 +390,7 @@ def checkout_then_wait_for_access(
     if probe.status_code == 200:
         return
 
-    _checkout_bundle_and_mock_webhook(
-        api_base_url,
+    _checkout_bundle_and_complete(
         student_api,
         jwt,
         user_sub,
@@ -514,10 +426,13 @@ def ensure_student_subscription(
     *,
     environment: str | None = None,
 ) -> str:
-    """Grant course access via bundle checkout + mock HyperPay webhook (RS-5).
+    """Grant course access via bundle checkout + mock completion (RS-5).
 
-    Returns the student's Cognito ``sub``. Skips when webhook prerequisites are missing.
+    Returns the student's Cognito ``sub``. Skips when checkout prerequisites are missing.
+    ``api_base_url`` is accepted for signature compatibility; requests go through
+    ``student_api`` so the completion carries the student's bearer token.
     """
+    _ = api_base_url
     skip_if_billing_webhook_unavailable()
 
     token = os.environ.get("INTEGRATION_COGNITO_JWT_STUDENT", "").strip()
@@ -529,8 +444,7 @@ def ensure_student_subscription(
     if resp.status_code == 200:
         return user_sub
 
-    _checkout_bundle_and_mock_webhook(
-        api_base_url,
+    _checkout_bundle_and_complete(
         student_api,
         token,
         user_sub,
@@ -544,8 +458,8 @@ def ensure_student_subscription(
 # --- Legacy aliases (subscription-era names; purchase flow underneath) ---
 
 def skip_if_mock_ipn_unavailable(resp: httpx.Response) -> None:
-    """Alias for ``skip_if_hyperpay_webhook_unavailable``."""
-    skip_if_hyperpay_webhook_unavailable(resp)
+    """Alias for ``skip_if_checkout_complete_unavailable``."""
+    skip_if_checkout_complete_unavailable(resp)
 
 
 def post_mock_subscription_activated(
@@ -556,10 +470,13 @@ def post_mock_subscription_activated(
     plan_id: str | None = None,
     timeout_sec: float = 30.0,
 ) -> httpx.Response:
-    """Legacy name — posts a non-purchase webhook probe (no access grant).
+    """Legacy name — no longer meaningful now that completion is a signed result token.
 
     Callers that need playback access should use ``ensure_student_subscription``.
     """
-    _ = user_sub, environment, plan_id
-    return post_hyperpay_webhook_probe(api_base_url, timeout_sec=timeout_sec)
+    _ = api_base_url, user_sub, environment, plan_id, timeout_sec
+    pytest.skip(
+        "legacy subscription webhook retired with Bank al Etihad; "
+        "use ensure_student_subscription"
+    )
 

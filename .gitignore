@@ -96,6 +96,9 @@ s3del-*.json
 # Operator-only notes (e.g. Cognito bootstrap scratch — not backed up by git)
 .local-operator-notes.txt
 
+# New-machine setup notes pasted into the repo root from a private drive
+LOCAL-MACHINE-BOOTSTRAP.md
+
 # Git history backup (before history rewrite)
 .backups/
 

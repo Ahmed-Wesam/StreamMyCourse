@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import logging
 from datetime import datetime, timezone
 from typing import Any, Callable, Optional
@@ -169,11 +170,69 @@ WHERE id IN (
 )
 """
 
+# Bank al Etihad checkout binding (Slice C). The billing edge has no DB access, so
+# these three statements are its only window onto the per-checkout JWK. Every one is
+# scoped by ``user_sub`` so a caller can never touch another student's row.
+#
+# None of them touch ``updated_at``: that column is the pending-reservation TTL clock
+# (``has_fresh_pending_checkout`` / ``delete_stale_pending_checkout``), and a binding
+# read/write must not be able to extend or shorten a checkout reservation window.
+_SET_CHECKOUT_JWK_FOR_USER_SQL = """
+UPDATE purchases
+SET checkout_jwk = %s::jsonb
+WHERE id = %s::uuid
+  AND user_sub = %s
+  AND environment = %s
+RETURNING id::text
+"""
+
+_GET_CHECKOUT_BINDING_FOR_USER_SQL = """
+SELECT
+    checkout_jwk,
+    amount_minor,
+    currency,
+    status,
+    (checkout_consumed_at IS NOT NULL) AS consumed
+FROM purchases
+WHERE id = %s::uuid
+  AND user_sub = %s
+  AND environment = %s
+LIMIT 1
+"""
+
+# Single conditional UPDATE: whoever flips NULL -> NOW() wins, everyone else sees
+# zero rows. Deliberately not read-then-write so concurrent checkout-complete
+# callbacks cannot both consume the same binding.
+_CONSUME_CHECKOUT_BINDING_FOR_USER_SQL = """
+UPDATE purchases
+SET checkout_consumed_at = NOW()
+WHERE checkout_consumed_at IS NULL
+  AND user_sub = %s
+  AND id = %s::uuid
+  AND environment = %s
+RETURNING id::text
+"""
+
 
 def _as_utc_aware(value: datetime) -> datetime:
     if value.tzinfo is None:
         return value.replace(tzinfo=timezone.utc)
     return value.astimezone(timezone.utc)
+
+
+def _jsonb_to_dict(value: Any) -> dict[str, Any] | None:
+    """Normalize a ``jsonb`` column to a dict (psycopg2 usually deserializes already)."""
+    if value is None:
+        return None
+    if isinstance(value, dict):
+        return dict(value)
+    if isinstance(value, str):
+        try:
+            parsed = json.loads(value)
+        except json.JSONDecodeError:
+            return None
+        return parsed if isinstance(parsed, dict) else None
+    return None
 
 
 class PurchaseRdsRepository:
@@ -466,7 +525,7 @@ class PurchaseRdsRepository:
         amount_minor: int,
         currency: str,
         ttl_minutes: int,
-        provider: str = "hyperpay",
+        provider: str = "bank_al_etihad",
     ) -> tuple[str, str | None]:
         """Atomically supersede stale pending, block fresh pending, or insert pending row.
 
@@ -558,3 +617,86 @@ class PurchaseRdsRepository:
             _DELETE_PURCHASES_FOR_USER_SQL,
             (user_sub,),
         )
+
+    # --- Bank al Etihad checkout binding (Slice C) -------------------------
+
+    def set_checkout_jwk_for_user(
+        self,
+        user_sub: str,
+        purchase_id: str,
+        checkout_jwk: dict[str, Any],
+    ) -> bool:
+        """Store the capture-context JWK on the caller's own purchase row.
+
+        Returns ``False`` when no row matched (unknown purchase *or* a purchase
+        owned by someone else) so the caller can fail closed without leaking
+        which of the two it was.
+        """
+        normalized_sub = (user_sub or "").strip()
+        pid = (purchase_id or "").strip()
+        if not normalized_sub or not pid:
+            return False
+        conn = self._connection()
+
+        def body() -> bool:
+            cur = conn.cursor()
+            cur.execute(
+                _SET_CHECKOUT_JWK_FOR_USER_SQL,
+                (
+                    json.dumps(checkout_jwk),
+                    pid,
+                    normalized_sub,
+                    self._deployment_environment,
+                ),
+            )
+            return cur.fetchone() is not None
+
+        return run_transaction(conn, body)
+
+    def get_checkout_binding_for_user(
+        self,
+        user_sub: str,
+        purchase_id: str,
+    ) -> dict[str, Any] | None:
+        """Read the JWK plus amount/currency/status/consumed for one owned purchase."""
+        normalized_sub = (user_sub or "").strip()
+        pid = (purchase_id or "").strip()
+        if not normalized_sub or not pid:
+            return None
+        cur = self._execute(
+            _GET_CHECKOUT_BINDING_FOR_USER_SQL,
+            (pid, normalized_sub, self._deployment_environment),
+        )
+        row = cur.fetchone()
+        if row is None:
+            return None
+        checkout_jwk, amount_minor, currency, status, consumed = row
+        return {
+            "checkout_jwk": _jsonb_to_dict(checkout_jwk),
+            "amount_minor": int(amount_minor),
+            "currency": str(currency),
+            "status": str(status),
+            "consumed": bool(consumed),
+        }
+
+    def consume_checkout_binding_for_user(
+        self,
+        user_sub: str,
+        purchase_id: str,
+    ) -> bool:
+        """Atomically claim the binding; ``True`` only for the first caller."""
+        normalized_sub = (user_sub or "").strip()
+        pid = (purchase_id or "").strip()
+        if not normalized_sub or not pid:
+            return False
+        conn = self._connection()
+
+        def body() -> bool:
+            cur = conn.cursor()
+            cur.execute(
+                _CONSUME_CHECKOUT_BINDING_FOR_USER_SQL,
+                (normalized_sub, pid, self._deployment_environment),
+            )
+            return cur.fetchone() is not None
+
+        return run_transaction(conn, body)

@@ -12,7 +12,7 @@ export const purchaseBundleCtaLabel = 'Buy full bundle'
 
 export const checkoutLoadingLabel = 'Starting checkout…'
 
-/** HyperPay COPYandPAY checkout — card fields only on provider widget. */
+/** Card checkout — card fields are only ever entered on the provider's hosted form. */
 export const checkoutCardHandledByProvider =
   'Card details are entered securely through our payment provider (Visa and Mastercard).'
 

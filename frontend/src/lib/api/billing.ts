@@ -18,7 +18,7 @@ export async function getPurchases(): Promise<PurchaseRecord[]> {
   return body.purchases ?? []
 }
 
-/** Start HyperPay widget checkout for a course or bundle (amount from server). */
+/** Start card checkout for a course or bundle (amount from server). */
 export async function createCheckoutSession(
   params: CreateCheckoutSessionBody,
 ): Promise<CheckoutSessionResponse> {
@@ -32,7 +32,18 @@ export async function createCheckoutSession(
   return httpPost<CheckoutSessionResponse>('/billing/checkout-session', body)
 }
 
-/** Poll catalog purchase row status (pending / paid / failed). Never calls HyperPay. */
+/**
+ * Report the provider's signed result token so the API can verify it and settle the purchase.
+ * Returns the settled purchase status (`paid` / `failed`).
+ */
+export async function checkoutComplete(
+  purchaseId: string,
+  resultJwt: string,
+): Promise<{ status: string }> {
+  return httpPost<{ status: string }>('/billing/checkout-complete', { purchaseId, resultJwt })
+}
+
+/** Poll catalog purchase row status (pending / paid / failed). */
 export async function getCheckoutStatus(
   purchaseId: string,
 ): Promise<{ status: string }> {

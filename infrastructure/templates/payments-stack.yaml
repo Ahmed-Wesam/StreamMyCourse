@@ -38,33 +38,51 @@ Parameters:
 
   PaymentProvider:
     Type: String
-    Default: hyperpay
+    Default: bank_al_etihad
     AllowedValues:
-      - hyperpay
+      - bank_al_etihad
       - mock
-    Description: PAYMENT_PROVIDER env (hyperpay live checkout or mock adapter)
+    Description: >-
+      PAYMENT_PROVIDER env (bank_al_etihad = live Payments+ checkout via Bank al
+      Etihad, mock = fake adapter for dev/CI).
 
-  HyperpaySecretArn:
+  BankAlEtihadSecretArn:
     Type: String
     Default: ''
-    Description: HYPERPAY_SECRET_ARN (Secrets Manager streammycourse/hyperpay/{env})
+    Description: >-
+      BANK_ALETIHAD_SECRET_ARN: Secrets Manager secret holding the Payments+ API
+      key (expected name streammycourse/bank-al-etihad/{env}). Secret JSON is
+      {"auth_token": "...", "base_url"?: "...", "capture_path"?: "..."}; only
+      auth_token is required.
 
-  HyperpayAccessToken:
-    Type: String
-    Default: ''
-    NoEcho: true
-    Description: Optional inline HYPERPAY_ACCESS_TOKEN (prod prefers Secrets Manager)
-
-  HyperpayEntityId:
-    Type: String
-    Default: ''
-    Description: Optional inline HYPERPAY_ENTITY_ID (prod prefers Secrets Manager)
-
-  HyperpayWebhookSecret:
+  BankAlEtihadAuthToken:
     Type: String
     Default: ''
     NoEcho: true
-    Description: Optional HYPERPAY_WEBHOOK_SECRET (64-char hex for AES-GCM webhooks)
+    Description: >-
+      Optional inline BANK_ALETIHAD_AUTH_TOKEN (prod prefers Secrets Manager).
+      Inline values win per field; the secret is only read when the inline token
+      is empty.
+
+  BankAlEtihadBaseUrl:
+    Type: String
+    Default: ''
+    Description: >-
+      BANK_ALETIHAD_BASE_URL for the Payments+ API. No default because the host
+      is environment specific. Known values: test
+      https://merchant-order-token.baelab.net, prod
+      https://merchant-order-token.bankaletihad.com.
+
+  BankAlEtihadCapturePath:
+    Type: String
+    Default: ''
+    Description: >-
+      BANK_ALETIHAD_CAPTURE_PATH for the Payments+ capture-context call. No
+      default because the path differs per environment and a wrong value fails
+      at checkout. Known values: test /v1/payments/capture-context (on
+      https://merchant-order-token.baelab.net) and prod
+      /v1/payments/app2/capture-context (on
+      https://merchant-order-token.bankaletihad.com). Set it explicitly per stack.
 
   BillingFulfillmentAlertEmail:
     Type: String
@@ -84,14 +102,15 @@ Parameters:
     Type: String
     Default: ''
     Description: >-
-      HyperPay shopperResultUrl (student SPA /billing/result after widget checkout).
+      Shopper return URL passed to Bank al Etihad (student SPA /billing/result
+      after the Payments+ checkout).
 
   CorsAllowOrigin:
     Type: String
     Default: ''
     Description: >-
       Comma-separated browser origins for billing manage routes (checkout-session,
-      checkout-status). Must match api-stack CorsAllowOrigin.
+      checkout-status, checkout-complete). Must match api-stack CorsAllowOrigin.
 
   DsqlClusterArn:
     Type: String
@@ -182,14 +201,14 @@ Resources:
                 Action:
                   - sqs:SendMessage
                 Resource: !GetAtt BillingFulfillmentQueue.Arn
-        - PolicyName: SecretsManagerHyperpay
+        - PolicyName: SecretsManagerBankAlEtihad
           PolicyDocument:
             Version: '2012-10-17'
             Statement:
               - Effect: Allow
                 Action:
                   - secretsmanager:GetSecretValue
-                Resource: !Sub 'arn:aws:secretsmanager:${AWS::Region}:${AWS::AccountId}:secret:streammycourse/hyperpay/*'
+                Resource: !Sub 'arn:aws:secretsmanager:${AWS::Region}:${AWS::AccountId}:secret:streammycourse/bank-al-etihad/*'
       Tags:
         - Key: Project
           Value: StreamMyCourse
@@ -228,10 +247,10 @@ Resources:
           DEPLOYMENT_ENVIRONMENT: !Ref Environment
           FULFILLMENT_QUEUE_URL: !Ref BillingFulfillmentQueue
           PAYMENT_PROVIDER: !Ref PaymentProvider
-          HYPERPAY_SECRET_ARN: !Ref HyperpaySecretArn
-          HYPERPAY_ACCESS_TOKEN: !Ref HyperpayAccessToken
-          HYPERPAY_ENTITY_ID: !Ref HyperpayEntityId
-          HYPERPAY_WEBHOOK_SECRET: !Ref HyperpayWebhookSecret
+          BANK_ALETIHAD_SECRET_ARN: !Ref BankAlEtihadSecretArn
+          BANK_ALETIHAD_AUTH_TOKEN: !Ref BankAlEtihadAuthToken
+          BANK_ALETIHAD_BASE_URL: !Ref BankAlEtihadBaseUrl
+          BANK_ALETIHAD_CAPTURE_PATH: !Ref BankAlEtihadCapturePath
           CATALOG_LAMBDA_ARN: !Ref CatalogLambdaArn
           BILLING_SHOPPER_RESULT_URL: !Ref BillingShopperResultUrl
           ALLOWED_ORIGINS: !Ref CorsAllowOrigin

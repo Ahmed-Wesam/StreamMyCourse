@@ -1,4 +1,4 @@
-"""Purchase checkout precheck (internal catalog invoke; no PayTabs HTTP)."""
+"""Purchase checkout precheck (internal catalog invoke; no provider HTTP)."""
 
 from __future__ import annotations
 
@@ -91,3 +91,57 @@ class PurchaseCheckoutService:
             product_type=normalized_type,
             course_id=course_id if normalized_type == "course" else None,
         )
+
+    # --- Bank al Etihad checkout binding (Slice C) -------------------------
+    #
+    # The billing edge cannot reach the database, so it drives the per-checkout
+    # JWK through these three calls. All of them are keyed on ``user_sub``: the
+    # repo filters on it, so an unknown purchase and a purchase owned by a
+    # different student are indistinguishable (no IDOR, no existence leak).
+
+    def persist_checkout_binding(
+        self,
+        user_sub: str,
+        *,
+        purchase_id: str,
+        checkout_jwk: dict[str, Any],
+    ) -> Dict[str, Any]:
+        """Store the one-time capture-context JWK on the caller's pending purchase."""
+        if not isinstance(checkout_jwk, dict) or not checkout_jwk:
+            raise ValueError("checkoutJwk is required for billing.checkout_binding")
+        stored = self._repo.set_checkout_jwk_for_user(
+            user_sub,
+            purchase_id,
+            checkout_jwk,
+        )
+        if not stored:
+            raise ValueError("purchase not found for this user")
+        return {"stored": True}
+
+    def load_checkout_binding(
+        self,
+        user_sub: str,
+        *,
+        purchase_id: str,
+    ) -> Dict[str, Any]:
+        """Return the JWK plus checkout state, or ``not_found`` for a foreign purchase."""
+        binding = self._repo.get_checkout_binding_for_user(user_sub, purchase_id)
+        if binding is None:
+            return {"blockReason": "not_found"}
+        return {
+            "checkoutJwk": binding["checkout_jwk"],
+            "amountMinor": binding["amount_minor"],
+            "currency": binding["currency"],
+            "consumed": binding["consumed"],
+            "status": binding["status"],
+        }
+
+    def consume_checkout_binding(
+        self,
+        user_sub: str,
+        *,
+        purchase_id: str,
+    ) -> Dict[str, Any]:
+        """Claim the binding exactly once; a replay gets ``{"consumed": False}``."""
+        consumed = self._repo.consume_checkout_binding_for_user(user_sub, purchase_id)
+        return {"consumed": consumed}

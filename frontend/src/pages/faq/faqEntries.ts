@@ -343,11 +343,11 @@ export const faqEntries: FaqEntry[] = [
   },
   {
     id: "faq-q-30",
-    dataQ: "What payment methods are supported? Credit debit card Visa Mastercard HyperPay",
+    dataQ: "What payment methods are supported? Credit debit card Visa Mastercard secure encrypted checkout",
     question: "What payment methods are supported?",
-    plain: "Research Spectrum accepts credit and debit cards (Visa, Mastercard) through HyperPay. All transactions are processed through secure, encrypted payment channels and Research Spectrum does not store card details.",
+    plain: "Research Spectrum accepts credit and debit cards (Visa, Mastercard). All transactions are processed through secure, encrypted payment channels and Research Spectrum does not store card details.",
     parts: [
-        "Research Spectrum accepts credit and debit cards (Visa, Mastercard) through HyperPay. All transactions are processed through secure, encrypted payment channels and Research Spectrum does not store card details.",
+        "Research Spectrum accepts credit and debit cards (Visa, Mastercard). All transactions are processed through secure, encrypted payment channels and Research Spectrum does not store card details.",
     ],
   },
   {

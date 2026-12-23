@@ -12,26 +12,28 @@ Course **modules**: `tests/integration/test_course_modules.py` covers `GET/POST/
 
 **Kinescope (prod default):** When `INTEGRATION_VIDEO_PROVIDER=kinescope`, `tests/integration/test_kinescope_drm_auth.py` posts the provider-shaped `{id, token}` payload to `POST /webhooks/kinescope/drm-auth` after playback mints `drmAuthToken`. Requires catalog deploy with `KINESCOPE_DRM_JWT_SECRET` and Kinescope project auth URL registered (`scripts/configure-kinescope-drm-auth.sh`, also run from `deploy-backend.sh` on kinescope envs).
 
-## Billing / purchase access (RS-5 + HyperPay)
+## Billing / purchase access (RS-5 + Bank al Etihad)
 
-Catalog lesson access requires a **paid course or bundle purchase** (not enrollment). Integration tests seed access via **`POST /billing/checkout-session`** (response includes **`checkoutId`**, **`currency": "JOD"`**, **`amountMinor`** in fils) followed by an encrypted mock **`POST /webhooks/payments/hyperpay`** (AES-GCM headers `X-Initialization-Vector`, `X-Authentication-Tag`).
+Catalog lesson access requires a **paid course or bundle purchase** (not enrollment). The provider is **Bank al Etihad Payments+** (CyberSource Unified Checkout, [ADR-0018](../../plans/architecture/adr-0018-bank-al-etihad-unified-checkout.md)). There is **no webhook**: checkout completes through the shopper-returned result token on **`POST /billing/checkout-complete`**, which verifies the JWT against the per-checkout key persisted at session time, consumes the binding, and enqueues `purchase.paid|failed` to SQS.
 
-- **`INTEGRATION_HYPERPAY_WEBHOOK_SECRET`**: 64-char hex webhook key (same as billing edge / Secrets Manager `webhook_secret`). Falls back to **`HYPERPAY_WEBHOOK_SECRET`**. Never commit or log this value.
-- **`INTEGRATION_BILLING_WEBHOOK`**: set to `0`, `false`, `no`, or `off` to skip tests that need the webhook (including `subscribed_course` / `enrolled_course` fixture path and purchase-dependent cases).
+Integration tests seed access with **`POST /billing/checkout-session`** (response includes **`checkoutId`**, **`sdkUrl`**, **`currency": "JOD"`**, **`amountMinor`** in fils, **`purchaseId`**) followed by **`POST /billing/checkout-complete`**.
+
+- **`PAYMENT_PROVIDER=mock` is required** for the access-granting helpers. The mock adapter accepts the fixed result token `mock-result-token`; the live adapter rejects it. Against a live edge every helper **skips** (it never grants access it did not earn) — see [`helpers/billing_access.py`](helpers/billing_access.py) `skip_if_checkout_complete_unavailable`.
+- **`INTEGRATION_BILLING_WEBHOOK`**: set to `0`, `false`, `no`, or `off` to skip tests that need a purchase (including the `subscribed_course` / `enrolled_course` fixture path). The variable name is historical; it now gates the checkout-completion path.
 - **`INTEGRATION_BILLING_ENV`**: optional; default `prod` — must match the deployment segment inside v2 cart ids (`v2|{env}|{user_sub}|bundle|{purchaseId}`).
 - Tests that assert **403 `purchase_required`** without a purchase may **skip** if the shared student JWT already has bundle access on prod (**`skip_if_student_has_subscription`**).
 
-If the payments stack is missing or billing is unconfigured, helpers skip with reasons such as **404** (route missing), **503 `billing_unconfigured`**, or **401** (webhook decrypt failed — check webhook secret).
+No `HYPERPAY_*` or webhook-secret variables are needed any more; encrypted-callback helpers were removed with the migration.
 
-**HyperPay full flow (eu-test widget URL + webhook → paid):** `tests/integration/test_billing_hyperpay_full_flow.py` needs a student **without** a paid bundle (default `ci-student@noreply.local` is RS-16 seeded — use `student-test@noreply.local` via `ensure-ci-verify-cognito-user.sh` and `LOCAL_COGNITO_USERNAME_STUDENT=student-test@noreply.local ./scripts/run-local-integration-tests.sh tests/integration/test_billing_hyperpay_full_flow.py`).
+If the payments stack is missing or billing is unconfigured, helpers skip with reasons such as **404** (route missing), **503 `billing_unconfigured`**, or **400** (checkout-complete rejected the mock token because the edge is not on `PAYMENT_PROVIDER=mock`).
 
-**Checkout E2E (WS6):** `tests/integration/test_billing_checkout_e2e.py` exercises `POST /billing/checkout-session` → HyperPay webhook → playback **200**, **409 `already_owned`** when the student already has a paid bundle (`ensure_student_subscription`), and **409 `checkout_in_progress`** on a second checkout before webhook (pending row). Requires **`INTEGRATION_COGNITO_JWT_STUDENT`** and webhook secret. Run only that file:
+**Checkout E2E:** `tests/integration/test_billing_catalog_preview.py` covers the public catalog billing route (`GET /billing/bundle`: JOD currency and whole-fils amount). Completion-dependent cases live in the purchase helpers and need **`INTEGRATION_COGNITO_JWT_STUDENT`** plus a mock edge:
 
 ```bash
-python -m pytest tests/integration/test_billing_checkout_e2e.py -q
+python -m pytest tests/integration/test_billing_catalog_preview.py -q
 ```
 
-Without a deployed prod API and Cognito student JWT (e.g. via `./scripts/run-local-integration-tests.sh`), collection may still require **`INTEGRATION_API_BASE_URL`** / **`INTEGRATION_VIDEO_BUCKET`** from `conftest.py`; individual tests skip when the student JWT or billing webhook is disabled.
+Without a deployed prod API and Cognito student JWT (e.g. via `./scripts/run-local-integration-tests.sh`), collection may still require **`INTEGRATION_API_BASE_URL`** / **`INTEGRATION_VIDEO_BUCKET`** from `conftest.py`; individual tests skip when the student JWT is missing or billing completion is disabled.
 
 **Troubleshooting (module tests):** If `GET …/modules` returns API Gateway JWT/IAM authorization errors (`Invalid key=value pair … Authorization header`), or lesson JSON lacks `moduleId` / `moduleOrder`, the API under test is behind the repo (PostgreSQL modules + `infrastructure/templates/api-stack.yaml`). Deploy tests the dev API before prod, so a local run against prod can still be behind until the prod jobs finish.
 
@@ -192,7 +194,7 @@ GitHub Deploy workflow **Integration HTTP tests** attaches **`environment: prod`
 |-----------|---------|------|-------------------|
 | Primary Teacher | `INTEGRATION_COGNITO_JWT` | Course owner, full mutating access | `test_courses.py`, `test_publish.py`, `test_lesson_ordering.py` |
 | Alt Teacher | `INTEGRATION_COGNITO_JWT_ALT` | Second teacher (cross-user access control) | `test_access_control.py` |
-| Student | `INTEGRATION_COGNITO_JWT_STUDENT` | Enrolled student (limited read/playback) | `test_enrollment.py`, `test_student_permissions_allowed.py`, `test_student_permissions_denials.py`, `test_progress.py`, `test_playback_auth.py`, `test_kinescope_drm_auth.py`, `test_billing_checkout_e2e.py` |
+| Student | `INTEGRATION_COGNITO_JWT_STUDENT` | Enrolled student (limited read/playback) | `test_enrollment.py`, `test_student_permissions_allowed.py`, `test_student_permissions_denials.py`, `test_progress.py`, `test_playback_auth.py`, `test_kinescope_drm_auth.py` |
 
 **On GitHub Environment `prod`** (Integration HTTP tests and persistence smoke):
 
@@ -235,7 +237,7 @@ tests/integration/
   test_playback_auth.py             -- video playback authorization (teacher + student principals)
   test_kinescope_drm_auth.py        -- Kinescope DRM auth webhook (subscription/owner via `{id, token}`)
   test_kinescope_webhook.py         -- Kinescope transcoding status webhook
-  test_billing_checkout_e2e.py      -- POST checkout-session, mock IPN, playback (WS6)
+  test_billing_catalog_preview.py   -- GET /billing/bundle (JOD whole fils)
   test_playback_upload.py           -- video upload and processing
   test_progress.py                  -- student progress tracking
   test_publish.py                   -- course publish/unpublish lifecycle

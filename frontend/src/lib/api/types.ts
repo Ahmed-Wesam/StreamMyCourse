@@ -271,9 +271,12 @@ type CheckoutBillingAddress = {
 }
 
 export type CheckoutSessionResponse = {
+  /** Opaque checkout/capture-context token passed to the provider SDK. */
   checkoutId: string
+  /** Subresource-integrity hash for the provider SDK script. */
   integrity: string
-  widgetScriptUrl: string
+  /** Provider SDK script URL (served by the bank; never hardcoded in the bundle). */
+  sdkUrl: string
   shopperResultUrl: string
   purchaseId?: string
   amountMinor?: number

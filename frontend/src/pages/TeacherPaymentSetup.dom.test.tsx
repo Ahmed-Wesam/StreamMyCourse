@@ -86,11 +86,11 @@ describe('TeacherPaymentSetup', () => {
     vi.restoreAllMocks()
   })
 
-  it('shows pricing heading and HyperPay copy without PayTabs checklist', async () => {
+  it('shows pricing heading and neutral provider copy without PayTabs checklist', async () => {
     renderPaymentSetup()
 
     expect(await screen.findByRole('heading', { name: /^Pricing$/i })).toBeTruthy()
-    expect(screen.getByText(/HyperPay/i)).toBeTruthy()
+    expect(screen.getByText(/card processing is handled by our payment provider/i)).toBeTruthy()
     expect(document.body.textContent?.includes('PayTabs')).toBe(false)
     expect(screen.queryByTestId('merchant-payout-status')).toBeNull()
   })

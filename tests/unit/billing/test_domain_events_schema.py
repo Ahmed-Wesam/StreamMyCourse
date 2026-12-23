@@ -10,8 +10,8 @@ from domain.events import SCHEMA_VERSION, BillingDomainEvent
 def _sample_event(**overrides: object) -> BillingDomainEvent:
     base = dict(
         event_type="purchase.paid",
-        provider="hyperpay",
-        provider_event_id="hyperpay:pay-1:000.000.000",
+        provider="bank_al_etihad",
+        provider_event_id="bank_al_etihad:pay-1:000.000.000",
         environment="dev",
         user_sub="cognito-sub-1",
         plan_id="",
@@ -33,7 +33,7 @@ def test_to_sqs_dict_includes_required_fields() -> None:
     data = event.to_sqs_dict()
     assert data["schema_version"] == 1
     assert data["event_type"] == "purchase.paid"
-    assert data["provider"] == "hyperpay"
+    assert data["provider"] == "bank_al_etihad"
     assert data["purchase_id"] == "c0000000-0000-4000-8000-000000000001"
     assert data["amount_minor"] == 50_000
     assert data["currency"] == "JOD"

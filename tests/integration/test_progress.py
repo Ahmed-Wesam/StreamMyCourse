@@ -8,7 +8,7 @@ These tests verify the progress service behavior including:
 - Course-level progress aggregation
 - Auto-completion at 92% ratio threshold
 
-Subscribed courses use ``ensure_student_subscription`` (HyperPay webhook path on prod).
+Subscribed courses use ``ensure_student_subscription`` (paid purchase path on prod).
 """
 
 from __future__ import annotations

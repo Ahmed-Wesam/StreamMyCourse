@@ -34,8 +34,8 @@ _REQUIRED_SQS_KEYS = frozenset(
 def test_edge_and_fulfillment_sqs_required_keys_match() -> None:
     sample = EdgeEvent(
         event_type="purchase.paid",
-        provider="hyperpay",
-        provider_event_id="hyperpay:T1:000.000.000",
+        provider="bank_al_etihad",
+        provider_event_id="bank_al_etihad:T1:000.000.000",
         environment="dev",
         user_sub="sub-1",
         plan_id="",

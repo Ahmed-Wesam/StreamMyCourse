@@ -1,4 +1,10 @@
-"""Payment provider port (WS2 + RS-5 one-time sale)."""
+"""Payment provider port (neutral one-time checkout).
+
+The port deliberately carries no acquirer vocabulary: a provider starts a hosted
+checkout and later turns a shopper-returned result token into a neutral
+``CheckoutCompletion``. Trust decisions (signature, amount, currency, status)
+belong to the adapter that knows the provider's token format.
+"""
 
 from __future__ import annotations
 
@@ -8,23 +14,39 @@ from typing import Any, Protocol, runtime_checkable
 from domain.checkout_billing import CheckoutBillingContact
 
 
-@dataclass(frozen=True)
-class SubscribeSessionResult:
-    redirect_url: str
+class BillingUnconfiguredError(Exception):
+    """Raised when provider credentials or routes are missing (maps to 503)."""
 
 
 @dataclass(frozen=True)
-class HyperPayCheckoutResult:
+class CheckoutCompletion:
+    """Outcome of a verified provider result token.
+
+    ``status`` is ``paid`` or ``failed``. ``failed`` covers authentic tokens that
+    report a non-success outcome (decline, abandoned 3-D Secure); adapters raise
+    instead of returning when the token itself cannot be trusted.
+    """
+
+    status: str
+    provider_tran_ref: str | None = None
+    amount_minor: int | None = None
+    currency: str | None = None
+
+
+@dataclass(frozen=True)
+class CheckoutSessionResult:
+    """Hosted-checkout session handed to the student SPA.
+
+    ``checkout_jwk`` is the one-time public key the provider published for this
+    checkout (from its capture context). The caller persists it with the pending
+    purchase so a result token can only be verified against the checkout that
+    produced it.
+    """
+
     checkout_id: str
-    widget_url: str
+    sdk_url: str
     integrity: str | None = None
-
-
-@dataclass(frozen=True)
-class CheckoutPlan:
-    amount_minor: int
-    currency: str
-    plan_key: str
+    checkout_jwk: dict | None = None
 
 
 @dataclass(frozen=True)
@@ -36,37 +58,6 @@ class CheckoutProduct:
 
 @runtime_checkable
 class PaymentProviderPort(Protocol):
-    def create_sale_session(
-        self,
-        *,
-        user_sub: str,
-        purchase_id: str,
-        product_type: str,
-        course_id: str | None,
-        product: CheckoutProduct,
-    ) -> SubscribeSessionResult:
-        """Start HPP one-time sale; returns redirect URL for the student SPA."""
-
-    def verify_webhook(
-        self,
-        raw_body: bytes,
-        signature_header: str,
-        server_key: str = "",
-    ) -> bool:
-        """Validate IPN / callback signature."""
-
-    def parse_webhook(
-        self,
-        raw_body: bytes,
-        *,
-        deployment_environment: str,
-        payload_digest: str = "",
-    ) -> list[Any]:
-        """Map provider payload to neutral domain events (WS3)."""
-
-    def cancel_agreement(self, agreement_id: str) -> None:
-        """Cancel Repeat Billing agreement (WS7 mock no-op; live deferred to WS8)."""
-
     def create_checkout(
         self,
         *,
@@ -77,19 +68,24 @@ class PaymentProviderPort(Protocol):
         product: CheckoutProduct,
         customer_email: str,
         billing: CheckoutBillingContact,
-    ) -> HyperPayCheckoutResult:
-        """Start HyperPay COPYandPAY checkout (JOD one-time purchase)."""
+    ) -> CheckoutSessionResult:
+        """Start a hosted checkout for one pending purchase."""
 
-    def fetch_checkout_result(self, checkout_id: str) -> dict[str, Any]:
-        """Poll HyperPay checkout payment status after shopper return."""
-
-    def decrypt_webhook(
+    def complete_checkout(
         self,
         *,
-        ciphertext_hex: bytes | str,
-        iv_hex: str,
-        auth_tag_hex: str,
-        webhook_secret_hex: str,
-    ) -> bytes:
-        """Decrypt AES-256-GCM HyperPay webhook body (IV/tag in HTTP headers)."""
+        result_jwt: str,
+        checkout_jwk: dict,
+        expected_amount_minor: int,
+        expected_currency: str,
+    ) -> CheckoutCompletion:
+        """Verify a shopper-returned result token against this checkout's JWK."""
 
+    def parse_webhook(
+        self,
+        raw_body: bytes,
+        *,
+        deployment_environment: str,
+        payload_digest: str = "",
+    ) -> list[Any]:
+        """Map a provider callback payload to neutral domain events (WS3)."""

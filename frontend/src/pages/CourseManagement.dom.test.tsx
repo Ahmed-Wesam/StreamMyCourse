@@ -342,13 +342,17 @@ describe('CourseManagement', () => {
     vi.restoreAllMocks()
   })
 
-  it('renders loading state initially', () => {
+  it('renders loading state initially', async () => {
     api.getCourse.mockImplementation(() => new Promise(() => {}))
     api.listLessons.mockImplementation(() => new Promise(() => {}))
 
     renderCourseManagement()
 
-    expect(document.querySelector('.animate-pulse')).toBeTruthy()
+    // The skeleton is rendered on the first commit; wait for it rather than reading the DOM
+    // synchronously, which races the initial effect under parallel suite load.
+    await waitFor(() => {
+      expect(document.querySelector('.animate-pulse')).toBeTruthy()
+    })
   })
 
   it('renders course not found when course is null', async () => {

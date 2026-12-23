@@ -28,6 +28,7 @@ vi.mock('./student-session-refresh', async (importOriginal) => {
 
 import {
   ApiError,
+  checkoutComplete,
   createCheckoutSession,
   getCheckoutStatus,
   getBundle,
@@ -532,7 +533,7 @@ describe('createCheckoutSession', () => {
           JSON.stringify({
             checkoutId: 'CHK-1',
             integrity: 'sha384-test',
-            widgetScriptUrl: 'https://eu-test.oppwa.com/v1/paymentWidgets.js?checkoutId=CHK-1',
+            sdkUrl: 'https://sdk.example.test/unified-checkout.js',
             shopperResultUrl: 'https://student.example/billing/result',
           }),
           {
@@ -557,6 +558,7 @@ describe('createCheckoutSession', () => {
   it('POSTs bundle checkout body', async () => {
     const result = await createCheckoutSession({ productType: 'bundle' })
     expect(result.checkoutId).toBe('CHK-1')
+    expect(result.sdkUrl).toBe('https://sdk.example.test/unified-checkout.js')
     const [, init] = vi.mocked(fetch).mock.calls[0]
     expect(JSON.parse((init?.body as string) ?? '{}')).toEqual({ productType: 'bundle' })
   })
@@ -618,6 +620,59 @@ describe('getCheckoutStatus', () => {
     const [url, init] = vi.mocked(fetch).mock.calls[0]
     expect(String(url)).toContain('/billing/checkout-status')
     expect(JSON.parse((init?.body as string) ?? '{}')).toEqual({ purchaseId: 'purch-abc' })
+  })
+})
+
+describe('checkoutComplete', () => {
+  const originalEnv = import.meta.env.VITE_API_BASE_URL
+
+  beforeEach(() => {
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async () => {
+        return new Response(JSON.stringify({ status: 'paid' }), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        })
+      }),
+    )
+    fetchAuthSessionMock.mockResolvedValue({ tokens: { idToken: 't' } })
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    ;(import.meta as any).env.VITE_API_BASE_URL = 'https://api.example/v1'
+  })
+
+  afterEach(() => {
+    vi.unstubAllGlobals()
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    ;(import.meta as any).env.VITE_API_BASE_URL = originalEnv
+    vi.clearAllMocks()
+  })
+
+  it('POSTs /billing/checkout-complete with purchaseId and resultJwt', async () => {
+    const result = await checkoutComplete('purch-abc', 'result-jwt-1')
+    expect(result.status).toBe('paid')
+    const [url, init] = vi.mocked(fetch).mock.calls[0]
+    expect(String(url)).toContain('/billing/checkout-complete')
+    expect(JSON.parse((init?.body as string) ?? '{}')).toEqual({
+      purchaseId: 'purch-abc',
+      resultJwt: 'result-jwt-1',
+    })
+  })
+
+  it('throws ApiError with invalid_result_token from failed responses', async () => {
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async () => {
+        return new Response(JSON.stringify({ message: 'Invalid result token', code: 'invalid_result_token' }), {
+          status: 400,
+          headers: { 'Content-Type': 'application/json' },
+        })
+      }),
+    )
+    await expect(checkoutComplete('purch-abc', 'bad')).rejects.toMatchObject({
+      status: 400,
+      code: 'invalid_result_token',
+    })
   })
 })
 

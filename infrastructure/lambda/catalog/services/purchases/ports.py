@@ -71,7 +71,7 @@ class PurchaseRepositoryPort(Protocol):
         amount_minor: int,
         currency: str,
         ttl_minutes: int,
-        provider: str = "hyperpay",
+        provider: str = "bank_al_etihad",
     ) -> str: ...
 
 

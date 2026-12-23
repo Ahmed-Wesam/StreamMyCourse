@@ -15,8 +15,8 @@ from fulfillment_config import FulfillmentConfig
 def _event_dict(**overrides: object) -> BillingDomainEvent:
     base = dict(
         event_type="purchase.paid",
-        provider="hyperpay",
-        provider_event_id="hyperpay:W1:A",
+        provider="bank_al_etihad",
+        provider_event_id="bank_al_etihad:W1:A",
         environment="dev",
         user_sub="sub-1",
         plan_id="",

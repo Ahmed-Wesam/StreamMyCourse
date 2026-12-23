@@ -1,6 +1,6 @@
 # ADR 0013 — One-Time Purchases and Bundle Entitlements (RS-5)
 
-> **Payment provider / currency:** HyperPay COPYandPAY in **JOD** ([ADR 0015](./adr-0015-hyperpay-copyandpay-jod.md)) supersedes PayTabs / **USD** sections below for PSP and currency. Entitlement rules, cart metadata, and checkout precheck in this ADR remain normative.
+> **Payment provider / currency:** **JOD** via **Bank al Etihad Payments+** (CyberSource Unified Checkout, [ADR-0018](./adr-0018-bank-al-etihad-unified-checkout.md)), which replaced the earlier PayTabs / **USD** sections below for PSP and currency. Entitlement rules, cart metadata, and checkout precheck in this ADR remain normative.
 
 ## Status
 
@@ -22,7 +22,7 @@ Ship **purchase-based entitlements** as the sole student unlock path for publish
 
 - **Currency:** USD list prices in **cents** (`courses.price_amount_minor`); PayTabs HPP `cart_currency=USD`.
 - **Products:** single **course** purchase, or platform **bundle** (`bundle_offers`) that grants access to **all published** courses at read time (full bundle price even if the student already owns some courses).
-- **Checkout:** signed-in only; browser return does **not** grant access — **IPN → SQS → fulfillment** is source of truth; refund IPN revokes via `previous_tran_ref`.
+- **Checkout:** signed-in only; browser return does **not** grant access by itself. **Amended by [ADR-0018](./adr-0018-bank-al-etihad-unified-checkout.md):** the authority is a **verified provider result JWT → SQS → fulfillment** (no IPN/webhook at launch); revocation via `previous_tran_ref` remains the worker's contract but is not auto-emitted yet.
 - **Enrollments** do not grant lesson access (analytics/history only), consistent with the old policy’s enrollment exclusion but with purchases replacing subscriptions.
 
 ### Catalog domain
@@ -65,7 +65,7 @@ Missing purchase → API surfaces **`purchase_required`** (student checkout UX).
 | Alternative | Why not |
 |-------------|---------|
 | Keep subscription + add à-la-carte | Dual entitlement logic and leftover JOD/subscription schema |
-| Grant access on browser return URL | Spoofable; IPN must remain authority |
+| Grant access on browser return URL | Spoofable; a verified provider result must remain the authority ([ADR-0018](./adr-0018-bank-al-etihad-unified-checkout.md)) |
 | Feature flag `BILLING_ENABLED` | Rejected; undeployed/missing secrets → `billing_unconfigured` is enough |
 
 ## Related
