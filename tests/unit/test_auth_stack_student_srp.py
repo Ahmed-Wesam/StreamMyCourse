@@ -33,6 +33,27 @@ def test_teacher_client_remains_google_only_oauth() -> None:
     assert re.search(r"SupportedIdentityProviders:\s*\n\s+- Google\s*$", teacher_block, re.M)
 
 
+def test_both_clients_request_the_admin_signin_scope() -> None:
+    """`aws.cognito.signin.user.admin` must be allowed on both clients.
+
+    The SPA's Amplify config requests openid + email + profile +
+    aws.cognito.signin.user.admin (needed for GetUser / fetchUserAttributes on the
+    access token). If a client omits that scope, Cognito rejects the hosted-UI
+    authorize request and sign-in fails with an error redirect.
+    """
+    text = _auth_stack_text()
+    assert text.count("aws.cognito.signin.user.admin") >= 2
+    for block_name, end_marker in (
+        ("StudentUserPoolClient:", "TeacherUserPoolClient:"),
+        ("TeacherUserPoolClient:", "CatalogUserPoolDomain:"),
+    ):
+        block = text[text.index(block_name) : text.index(end_marker)]
+        assert "aws.cognito.signin.user.admin" in block, block_name
+        assert "openid" in block, block_name
+        assert "email" in block, block_name
+        assert "profile" in block, block_name
+
+
 def test_pre_signup_lambda_and_permissions_wired() -> None:
     text = _auth_stack_text()
     assert "CognitoPreSignUpLambda:" in text
