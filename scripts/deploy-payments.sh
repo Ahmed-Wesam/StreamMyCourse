@@ -15,15 +15,15 @@
 # BANK_ALETIHAD_CAPTURE_PATH must be non-empty.
 set -euo pipefail
 
-ENV="${1:?Usage: deploy-payments.sh <prod> <region> <artifact_bucket> <suffix>}"
+ENV="${1:?Usage: deploy-payments.sh <prod|dev> <region> <artifact_bucket> <suffix>}"
 REGION="${2:?region}"
 ARTIFACT_BUCKET="${3:?artifact bucket}"
 SUFFIX="${4:?suffix}"
 
 case "$ENV" in
-prod) ;;
+prod | dev) ;;
 *)
-  echo "Environment must be prod, got: $ENV" >&2
+  echo "Environment must be prod or dev, got: $ENV" >&2
   exit 1
   ;;
 esac

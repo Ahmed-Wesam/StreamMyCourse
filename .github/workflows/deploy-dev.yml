@@ -225,3 +225,71 @@ jobs:
         run: |
           chmod +x scripts/deploy-dev.sh
           ./scripts/deploy-dev.sh dev api
+
+  deploy-payments-dev:
+    name: Payments (dev) — billing edge + fulfillment
+    runs-on: ubuntu-latest
+    needs: [resolve-oidc-deploy-role, deploy-api-dev]
+    environment: dev
+    permissions:
+      id-token: write
+      contents: read
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: ${{ inputs.checkout_ref || github.sha }}
+
+      - name: Configure AWS credentials (OIDC)
+        uses: aws-actions/configure-aws-credentials@v6
+        with:
+          role-to-assume: ${{ needs.resolve-oidc-deploy-role.outputs.aws_deploy_role_arn }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.11"
+
+      # Dev uses the bank's TEST credentials and test routing; prod uses live ones.
+      # The script prints BANK_ALETIHAD_SECRET_ARN=<arn>; capture it for the deploy step
+      # (same contract as the prod workflow).
+      - name: Ensure Bank al Etihad secret (dev)
+        id: bank_al_etihad_secret_dev
+        env:
+          BANK_ALETIHAD_AUTH_TOKEN: ${{ secrets.BANK_ALETIHAD_AUTH_TOKEN }}
+          BANK_ALETIHAD_BASE_URL: ${{ secrets.BANK_ALETIHAD_BASE_URL }}
+          BANK_ALETIHAD_CAPTURE_PATH: ${{ secrets.BANK_ALETIHAD_CAPTURE_PATH }}
+          BANK_ALETIHAD_SECRET_ID: streammycourse/bank-al-etihad/dev
+          AWS_REGION: ${{ env.AWS_REGION }}
+        run: |
+          set -euo pipefail
+          chmod +x scripts/ensure-bank-al-etihad-secret.sh
+          eval "$(./scripts/ensure-bank-al-etihad-secret.sh | tail -n 1)"
+          echo "arn=${BANK_ALETIHAD_SECRET_ARN}" >> "$GITHUB_OUTPUT"
+
+      - name: Deploy payments stack (dev)
+        env:
+          BANK_ALETIHAD_BASE_URL: ${{ secrets.BANK_ALETIHAD_BASE_URL }}
+          BANK_ALETIHAD_CAPTURE_PATH: ${{ secrets.BANK_ALETIHAD_CAPTURE_PATH }}
+          BANK_ALETIHAD_SECRET_ARN: ${{ steps.bank_al_etihad_secret_dev.outputs.arn }}
+          PAYMENT_PROVIDER: ${{ vars.PAYMENT_PROVIDER }}
+        run: |
+          set -euo pipefail
+          if [[ -z "${BANK_ALETIHAD_SECRET_ARN:-}" ]]; then
+            BANK_ALETIHAD_SECRET_ARN="$(aws secretsmanager describe-secret \
+              --secret-id streammycourse/bank-al-etihad/dev \
+              --region "${AWS_REGION:-eu-west-1}" \
+              --query ARN \
+              --output text 2>/dev/null || true)"
+            if [[ -n "${BANK_ALETIHAD_SECRET_ARN}" && "${BANK_ALETIHAD_SECRET_ARN}" != "None" ]]; then
+              export BANK_ALETIHAD_SECRET_ARN
+            fi
+          fi
+          chmod +x scripts/deploy-dev.sh
+          ./scripts/deploy-dev.sh dev payments
+
+      # Re-deploy the API stage so it picks up the billing edge ARN the payments
+      # stack just created (HasBillingEdgeLambdaArn gates the checkout routes).
+      - name: Re-deploy API stack (dev) with billing edge
+        run: |
+          chmod +x scripts/deploy-dev.sh
+          ./scripts/deploy-dev.sh dev api

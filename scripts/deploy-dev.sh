@@ -17,8 +17,8 @@ _run_dev_stage_python() {
   "$PYTHON" "$ROOT/scripts/dev_stage.py" "$@"
 }
 
-ENV="${1:?Usage: deploy-dev.sh dev <dsql|schema|auth|video|api>}"
-SUB="${2:?Usage: deploy-dev.sh dev <dsql|schema|auth|video|api>}"
+ENV="${1:?Usage: deploy-dev.sh dev <dsql|schema|auth|video|payments|api>}"
+SUB="${2:?Usage: deploy-dev.sh dev <dsql|schema|auth|video|payments|api>}"
 _refuse_dev "$ENV"
 
 REGION="${AWS_REGION:-eu-west-1}"
@@ -285,6 +285,7 @@ _api_overrides_to_args() {
   local student_id="$4"
   local cleanup_url="$5"
   local cleanup_arn="$6"
+  local billing_arn="${7:-}"
   mapfile -t OVERRIDES < <("$PYTHON" - <<PY
 import sys
 sys.path.insert(0, "${ROOT}/scripts")
@@ -301,6 +302,7 @@ overrides = api_parameter_overrides(
     token_authorizer_key="${AUTH_ZIP_KEY}",
     media_cleanup_queue_url="${cleanup_url}",
     media_cleanup_queue_arn="${cleanup_arn}",
+    billing_edge_lambda_arn="${billing_arn}",
 )
 for o in overrides:
     print(o)
@@ -451,8 +453,18 @@ api)
   fi
   _upload_catalog_bundles
   _deploy_dev_media_cleanup_worker "$VIDEO_BUCKET" "$MEDIA_CLEANUP_QUEUE_URL" "$MEDIA_CLEANUP_QUEUE_ARN"
+  # Billing edge (dev) is optional: it is wired into the API stage only when the
+  # payments stack has already been deployed for dev.
+  BILLING_EDGE_LAMBDA_ARN="$(aws cloudformation describe-stacks \
+    --stack-name "StreamMyCourse-Payments-dev" \
+    --region "$REGION" \
+    --query "Stacks[0].Outputs[?OutputKey=='BillingEdgeLambdaArn'].OutputValue" \
+    --output text 2>/dev/null || true)"
+  if [[ "$BILLING_EDGE_LAMBDA_ARN" == "None" ]]; then
+    BILLING_EDGE_LAMBDA_ARN=""
+  fi
   _api_overrides_to_args "$VIDEO_BUCKET" "$POOL_ARN" "$COGNITO_CLIENT_IDS" "$STUDENT_CLIENT" \
-    "$MEDIA_CLEANUP_QUEUE_URL" "$MEDIA_CLEANUP_QUEUE_ARN"
+    "$MEDIA_CLEANUP_QUEUE_URL" "$MEDIA_CLEANUP_QUEUE_ARN" "$BILLING_EDGE_LAMBDA_ARN"
   aws cloudformation deploy \
     --template-file "${TEMPLATE_DIR}/api-stack.yaml" \
     --s3-bucket "$ARTIFACT_BUCKET" \
@@ -462,6 +474,32 @@ api)
     --region "$REGION" \
     --no-fail-on-empty-changeset \
     --parameter-overrides "${API_OVERRIDE_ARGS[@]}"
+  ;;
+
+payments)
+  _dsql_dev_outputs
+  _assert_dsql_differs_from_prod
+  _upload_catalog_bundles
+  CATALOG_LAMBDA_NAME="$(aws cloudformation describe-stacks \
+    --stack-name "$API_STACK" \
+    --region "$REGION" \
+    --query "Stacks[0].Outputs[?OutputKey=='LambdaFunctionName'].OutputValue" \
+    --output text 2>/dev/null || true)"
+  CATALOG_LAMBDA_ARN=""
+  if [[ -n "$CATALOG_LAMBDA_NAME" && "$CATALOG_LAMBDA_NAME" != "None" ]]; then
+    CATALOG_LAMBDA_ARN="$(aws lambda get-function \
+      --function-name "$CATALOG_LAMBDA_NAME" \
+      --region "$REGION" \
+      --query 'Configuration.FunctionArn' \
+      --output text 2>/dev/null || true)"
+  fi
+  if [[ "$CATALOG_LAMBDA_ARN" == "None" ]]; then
+    CATALOG_LAMBDA_ARN=""
+  fi
+  BILLING_SHOPPER_RESULT_URL="${BILLING_SHOPPER_RESULT_URL:-http://localhost:5173/billing/result}"
+  export PAYMENT_PROVIDER="${PAYMENT_PROVIDER:-bank_al_etihad}"
+  export BILLING_SHOPPER_RESULT_URL CATALOG_LAMBDA_ARN
+  "${ROOT}/scripts/deploy-payments.sh" dev "$REGION" "$ARTIFACT_BUCKET" "$SUFFIX"
   ;;
 
 *)

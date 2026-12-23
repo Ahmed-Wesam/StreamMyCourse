@@ -4,7 +4,7 @@ Description: 'StreamMyCourse - Billing edge + fulfillment queue/worker (Aurora D
 Parameters:
   Environment:
     Type: String
-    AllowedValues: [prod]
+    AllowedValues: [prod, dev]
     Default: prod
     Description: Deployment environment
 

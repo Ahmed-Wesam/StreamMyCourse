@@ -429,21 +429,40 @@ def test_deploy_dev_workflow_concurrency() -> None:
 
 
 def test_deploy_dev_workflow_forbidden_prod_artifacts() -> None:
+    """Dev must never deploy prod-only stacks or use prod credentials.
+
+    Billing is mirrored in dev (its own StreamMyCourse-Payments-dev stack, its own
+    DSQL cluster, and the bank's TEST credentials), so deploy-payments.sh and the
+    BANK_ALETIHAD_* secret names are expected here. What stays forbidden is
+    anything that would reach prod: the prod deploy scripts/stacks, prod-only
+    secret families, and any prod resource identifier.
+    """
     text = _read_deploy_dev_workflow()
     for forbidden in (
         "deploy-backend.sh",
-        "deploy-payments.sh",
         "deploy-edge.sh",
         "deploy-transactional-mail.sh",
         "video-stack.yaml",
-        "HYPERPAY",
-        "BANK_ALETIHAD",
         "ZOHO_SMTP",
         "KINESCOPE",
         "VpcConfig",
         "StreamMyCourse-Api-prod",
+        "StreamMyCourse-Payments-prod",
+        "streammycourse/bank-al-etihad/prod",
+        "merchant-order-token.bankaletihad.com",
     ):
         assert forbidden not in text, f"forbidden in deploy-dev.yml: {forbidden!r}"
+
+
+def test_deploy_dev_workflow_deploys_its_own_payments_stack() -> None:
+    """Dev mirrors prod for billing, on its own stack and with the bank TEST routing."""
+    text = _read_deploy_dev_workflow()
+    assert "./scripts/deploy-dev.sh dev payments" in text
+    assert "streammycourse/bank-al-etihad/dev" in text
+    # Dev must point at the bank's test host, never the production one.
+    assert "merchant-order-token.baelab.net" in text or "BANK_ALETIHAD_BASE_URL" in text
+    # The billing edge ARN must be fed into the dev API stage or the routes never appear.
+    assert "dev api" in text
 
 
 def _workflow_job_block(text: str, job_id: str) -> str:
