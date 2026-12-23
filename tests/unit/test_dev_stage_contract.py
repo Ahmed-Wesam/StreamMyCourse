@@ -477,6 +477,19 @@ def test_deploy_dev_workflow_hosts_spa_on_dev_subdomains() -> None:
     assert "researchspectrum.org/" not in text
 
 
+def test_deploy_dev_workflow_passes_site_origins_to_cors() -> None:
+    """Every dev API deploy must forward DEV_SITE_ORIGINS into CorsAllowOrigin.
+
+    Without it, deploy-dev.sh falls back to localhost-only and the hosted dev SPA
+    cannot call the API (the browser blocks it), even though the site loads.
+    """
+    text = _read_deploy_dev_workflow()
+    api_deploys = text.count("deploy-dev.sh dev api")
+    assert api_deploys >= 1
+    # Each api deploy step must carry the origins variable.
+    assert text.count("DEV_SITE_ORIGINS") >= api_deploys
+
+
 def _workflow_job_block(text: str, job_id: str) -> str:
     marker = f"  {job_id}:"
     start = text.index(marker)

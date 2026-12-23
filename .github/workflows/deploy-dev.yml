@@ -222,6 +222,10 @@ jobs:
           python-version: "3.11"
 
       - name: Deploy API stack (dev)
+        env:
+          # The hosted dev SPA lives on an https subdomain; it must be in the CORS
+          # allowlist or the browser cannot call the API.
+          DEV_SITE_ORIGINS: ${{ vars.DEV_SITE_ORIGINS }}
         run: |
           chmod +x scripts/deploy-dev.sh
           ./scripts/deploy-dev.sh dev api
@@ -290,6 +294,8 @@ jobs:
       # Re-deploy the API stage so it picks up the billing edge ARN the payments
       # stack just created (HasBillingEdgeLambdaArn gates the checkout routes).
       - name: Re-deploy API stack (dev) with billing edge
+        env:
+          DEV_SITE_ORIGINS: ${{ vars.DEV_SITE_ORIGINS }}
         run: |
           chmod +x scripts/deploy-dev.sh
           ./scripts/deploy-dev.sh dev api
