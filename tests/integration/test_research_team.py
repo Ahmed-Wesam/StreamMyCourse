@@ -12,7 +12,7 @@ import pytest
 from helpers.api import ApiClient
 from helpers.cognito_auth import (
     admin_delete_cognito_user,
-    mint_native_signup_tokens,
+    mint_confirmed_student_tokens,
     resolve_student_pool_config_or_skip,
     student_client_supports_native_signup,
 )
@@ -54,7 +54,7 @@ def _throwaway_student_api() -> tuple[ApiClient, object, str]:
     student_client_supports_native_signup(pool)
     email = f"rt-student-{uuid.uuid4().hex[:12]}@noreply.local"
     password = f"Rt-Test-{uuid.uuid4().hex[:8]}!aA1"
-    tokens = mint_native_signup_tokens(cfg=pool, email=email, password=password)
+    tokens = mint_confirmed_student_tokens(cfg=pool, email=email, password=password)
     client = httpx.Client(
         base_url=_api_base(),
         headers={"Authorization": f"Bearer {tokens.id_token}"},
@@ -68,7 +68,7 @@ def _throwaway_admin_api() -> tuple[ApiClient, object, str]:
     student_client_supports_native_signup(pool)
     email = f"rt-admin-{uuid.uuid4().hex[:12]}@noreply.local"
     password = f"Rt-Adm-{uuid.uuid4().hex[:8]}!aA1"
-    mint_native_signup_tokens(cfg=pool, email=email, password=password)
+    mint_confirmed_student_tokens(cfg=pool, email=email, password=password)
     cognito = boto3.client("cognito-idp", region_name=pool.region)
     cognito.admin_update_user_attributes(
         UserPoolId=pool.user_pool_id,

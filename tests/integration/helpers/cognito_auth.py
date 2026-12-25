@@ -163,6 +163,70 @@ def admin_delete_cognito_user(*, cfg: StudentPoolConfig, username: str) -> None:
         return
 
 
+def mint_confirmed_student_tokens(
+    *,
+    cfg: StudentPoolConfig,
+    email: str,
+    password: str,
+) -> StudentAuthTokens:
+    """Admin-create a confirmed student without public sign_up or Cognito mail."""
+    cognito = boto3.client("cognito-idp", region_name=cfg.region)
+    created = False
+    succeeded = False
+    try:
+        try:
+            cognito.admin_create_user(
+                UserPoolId=cfg.user_pool_id,
+                Username=email,
+                MessageAction="SUPPRESS",
+                UserAttributes=[
+                    {"Name": "email", "Value": email},
+                    {"Name": "email_verified", "Value": "true"},
+                ],
+            )
+        except ClientError as exc:
+            code = str(exc.response.get("Error", {}).get("Code", "") or "")
+            pytest.fail(f"Cognito admin_create_user failed ({code})")
+        except BotoCoreError as exc:
+            pytest.fail(f"Cognito admin_create_user failed: {exc}")
+        created = True
+
+        try:
+            cognito.admin_set_user_password(
+                UserPoolId=cfg.user_pool_id,
+                Username=email,
+                Password=password,
+                Permanent=True,
+            )
+            resp = cognito.admin_initiate_auth(
+                UserPoolId=cfg.user_pool_id,
+                ClientId=cfg.client_id,
+                AuthFlow="ADMIN_USER_PASSWORD_AUTH",
+                AuthParameters={"USERNAME": email, "PASSWORD": password},
+            )
+        except (BotoCoreError, ClientError) as exc:
+            pytest.fail(f"Admin-created student password/auth failed: {exc}")
+
+        auth = resp.get("AuthenticationResult") or {}
+        id_token = str(auth.get("IdToken") or "").strip()
+        access_token = str(auth.get("AccessToken") or "").strip()
+        refresh_token = str(auth.get("RefreshToken") or "").strip()
+        if not id_token:
+            pytest.fail("admin_initiate_auth after admin_create_user did not return IdToken")
+
+        tokens = StudentAuthTokens(
+            id_token=id_token,
+            access_token=access_token,
+            refresh_token=refresh_token,
+            student_session_id=student_session_id_from_id_token(id_token),
+        )
+        succeeded = True
+        return tokens
+    finally:
+        if created and not succeeded:
+            admin_delete_cognito_user(cfg=cfg, username=email)
+
+
 def mint_native_signup_tokens(
     *,
     cfg: StudentPoolConfig,

@@ -17,7 +17,7 @@ from helpers.api import ApiClient
 from helpers.billing_access import billing_environment, decode_jwt_sub
 from helpers.cognito_auth import (
     admin_delete_cognito_user,
-    mint_native_signup_tokens,
+    mint_confirmed_student_tokens,
     resolve_student_pool_config_or_skip,
 )
 from helpers.dsql_audit import admin_connect, execute_scalar
@@ -100,7 +100,7 @@ def test_delete_student_leaves_course_then_course_delete_removes_rows(
     assert api.mark_video_ready(course.course_id, lesson.lesson_id).status_code == 200
     assert api.publish_course(course.course_id).status_code == 200
 
-    tokens = mint_native_signup_tokens(cfg=pool, email=email, password=password)
+    tokens = mint_confirmed_student_tokens(cfg=pool, email=email, password=password)
     headers = {"Authorization": f"Bearer {tokens.id_token}"}
     import httpx
 
@@ -185,7 +185,7 @@ def test_fulfillment_paid_grants_course_access(api: ApiClient, course_factory, l
     assert api.publish_course(course.course_id).status_code == 200
     pool = resolve_student_pool_config_or_skip()
     email, password = _email(), _password()
-    tokens = mint_native_signup_tokens(cfg=pool, email=email, password=password)
+    tokens = mint_confirmed_student_tokens(cfg=pool, email=email, password=password)
     headers = {"Authorization": f"Bearer {tokens.id_token}"}
     me = api.get_users_me(headers=headers)
     student_sub = str(me.json().get("userId") or me.json().get("cognitoSub") or "")

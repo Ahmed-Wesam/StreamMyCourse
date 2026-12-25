@@ -14,7 +14,7 @@ import pytest
 from helpers.api import ApiClient
 from helpers.cognito_auth import (
     admin_delete_cognito_user,
-    mint_native_signup_tokens,
+    mint_confirmed_student_tokens,
     resolve_student_pool_config_or_skip,
     student_client_supports_native_signup,
 )
@@ -55,7 +55,7 @@ def test_users_me_learning_preferences_round_trip(api: ApiClient) -> None:
     email = _email()
     password = _password()
     try:
-        tokens = mint_native_signup_tokens(cfg=pool, email=email, password=password)
+        tokens = mint_confirmed_student_tokens(cfg=pool, email=email, password=password)
         headers = {"Authorization": f"Bearer {tokens.id_token}"}
 
         get0 = api.get_users_me(headers=headers)
