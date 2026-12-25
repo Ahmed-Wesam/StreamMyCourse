@@ -90,7 +90,7 @@ The **path differs as well as the host**, so both are separate parameters. Mixin
 
 ---
 
-## Migration 0006 (NOT yet applied)
+## Migration 0006 (applied)
 
 [`0006_purchases_bank_al_etihad.sql`](../database/dsql/0006_purchases_bank_al_etihad.sql) adds the two checkout-binding columns and moves the provider default:
 
@@ -98,7 +98,7 @@ The **path differs as well as the host**, so both are separate parameters. Mixin
 - `app.purchases.checkout_consumed_at TIMESTAMPTZ` — the `NULL -> NOW()` guard that makes a binding redeemable once
 - `purchases.provider` default `hyperpay` -> `bank_al_etihad`
 
-**This migration has not been applied to any cluster.** Without it, `checkout-session` fails when it tries to persist the JWK, so **apply it before the first live checkout**.
+**Applied** on `StreamMyCourse-Dsql-prod` and `StreamMyCourse-Dsql-dev` (`app.schema_migrations` contains `0006`; both checkout-binding columns exist). Re-apply is idempotent if a cluster is rebuilt.
 
 Apply through the DSQL applier (it splits the file, runs one DDL statement per transaction, and records `schema_migrations`):
 
@@ -247,7 +247,7 @@ Teachers copy from **Payment setup** (`/settings/payments`) if preferred.
 
 ## Go-live checklist
 
-1. **Migration:** apply **0006** to `StreamMyCourse-Dsql-prod` (see above) and confirm `schema_migrations` has `0006`.
+1. **Migration:** confirm `schema_migrations` has `0006` on `StreamMyCourse-Dsql-prod` (already applied; re-apply is idempotent).
 2. **GitHub `prod` secrets:** `BANK_ALETIHAD_AUTH_TOKEN`, `BANK_ALETIHAD_BASE_URL`, `BANK_ALETIHAD_CAPTURE_PATH` (optional `BANK_ALETIHAD_SECRET_ARN`). Delete all `HYPERPAY_*`.
 3. **Secret:** [`ensure-bank-al-etihad-secret.sh`](../../scripts/ensure-bank-al-etihad-secret.sh) creates/updates `streammycourse/bank-al-etihad/prod`.
 4. **Provider:** `PAYMENT_PROVIDER=bank_al_etihad`; redeploy payments + API stacks.

@@ -94,7 +94,7 @@ The adapter branches on the envelope's `code`, never on the HTTP status: `code i
 
 ### Cons
 
-- **Two new columns on `app.purchases`** — `checkout_jwk JSONB` and `checkout_consumed_at TIMESTAMPTZ` — plus a provider default change ([`0006_purchases_bank_al_etihad.sql`](../../infrastructure/database/dsql/0006_purchases_bank_al_etihad.sql)). **Not yet applied to any cluster.**
+- **Two new columns on `app.purchases`** — `checkout_jwk JSONB` and `checkout_consumed_at TIMESTAMPTZ` — plus a provider default change ([`0006_purchases_bank_al_etihad.sql`](../../infrastructure/database/dsql/0006_purchases_bank_al_etihad.sql)). **Applied** on `StreamMyCourse-Dsql-prod` and `StreamMyCourse-Dsql-dev`.
 - **Completion depends on the browser returning.** A shopper who closes the tab after paying leaves the purchase `pending` with the binding unconsumed. There is no push-based reconciliation to correct it yet; an operator has to read the acquirer's back office and settle by hand.
 - **Refunds and voids are not auto-reconciled.** `purchase.revoked` still exists in the fulfillment worker for `previous_tran_ref`-style revocation, but nothing emits it for Bank al Etihad — a refund in the bank portal does not revoke access.
 - One extra catalog round trip per checkout and per completion (`persist`, then `load` + `consume`).
@@ -115,7 +115,7 @@ The adapter branches on the envelope's `code`, never on the HTTP status: `code i
 
 - **Webhooks with MLE** — register a CyberSource notification URL once the bank provisions message-level encryption keys; `parse_webhook` becomes the reconciliation path for browsers that never returned.
 - **`refresh-payment-status`** — implement once REST API keys exist, to settle `pending` rows and to reconcile refunds/voids automatically.
-- **Apply migration `0006`** to `StreamMyCourse-Dsql-prod` (and dev) via [`apply-dsql-schema.py`](../../scripts/apply-dsql-schema.py) before the first live checkout.
+- **Migration `0006`** is applied on `StreamMyCourse-Dsql-prod` and `StreamMyCourse-Dsql-dev`. Re-apply via [`apply-dsql-schema.py`](../../scripts/apply-dsql-schema.py) only if a cluster is rebuilt.
 - **Retire the remaining `HYPERPAY_*` GitHub secrets** and confirm no `streammycourse/hyperpay/*` secret survives in Secrets Manager.
 
 ## Related

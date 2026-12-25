@@ -179,6 +179,7 @@ Your AWS profile needs:
 - `cloudformation:DescribeStacks` on **StreamMyCourse-Api-prod**, **StreamMyCourse-Video-prod**, and **StreamMyCourse-Auth-prod**
 - `s3:ListBucket`, `s3:DeleteObject` on that environment's video bucket (safety-net cleanup; requires `INTEGRATION_ALLOW_PROD_CLEANUP=1`)
 - `cognito-idp:AdminInitiateAuth` on the prod user pool (for JWT minting via `run-local-integration-tests.sh`).
+- `cognito-idp:AdminCreateUser`, `AdminSetUserPassword`, and `AdminDeleteUser` on the target pool for throwaway students (certificates, preferences, research-team, integrity). Those tests do **not** call public `sign_up`.
 
 The HTTP test calls themselves only need **`INTEGRATION_COGNITO_JWT`** when routes require auth — they do not otherwise need AWS credentials. AWS credentials power the safety-net cleanup at session end.
 
@@ -186,7 +187,9 @@ The HTTP test calls themselves only need **`INTEGRATION_COGNITO_JWT`** when rout
 
 GitHub Deploy workflow **Integration HTTP tests** attaches **`environment: prod`** for **`COGNITO_VERIFY_*`**. It resolves **`StreamMyCourse-Api-dev`**, **`StreamMyCourse-DevVideo-dev`**, and **`StreamMyCourse-Dsql-dev`**, then mints **`INTEGRATION_COGNITO_JWT`** from **`StreamMyCourse-Auth-dev`** with **`ADMIN_USER_PASSWORD_AUTH`** and **`TeacherUserPoolClientId`**. `INTEGRATION_VIDEO_PROVIDER=s3`. Prod stacks are not the target (see **`deploy-backend.yml`**).
 
-**RS-6 native sign-up:** [`test_native_signup_profile.py`](test_native_signup_profile.py) creates a disposable `rs6-test-*@researchspectrum.org` user via public **`sign_up`** + **`admin_confirm_sign_up`**, then **`PATCH /users/me`** and **`GET /users/me`**; **`admin_delete_user`** in teardown. Skips when the student client lacks SRP/COGNITO, when **`PATCH /users/me`** returns **404** (migration **016** / API method not deployed), or when **`INTEGRATION_API_BASE_URL`** / AWS stack resolution is unavailable.
+**Throwaway students:** [`mint_confirmed_student_tokens`](helpers/cognito_auth.py) creates a confirmed user with **`AdminCreateUser`** (`MessageAction=SUPPRESS`) so Cognito does not send default mail. Certificates, preferences, research-team, and integrity tests use that helper.
+
+**RS-6 native sign-up:** [`test_native_signup_profile.py`](test_native_signup_profile.py) is the only integration file that creates a disposable `rs6-test-*@researchspectrum.org` user via public **`sign_up`** + **`admin_confirm_sign_up`**, then **`PATCH /users/me`** and **`GET /users/me`**; **`admin_delete_user`** in teardown. Skips when the student client lacks SRP/COGNITO, when **`PATCH /users/me`** returns **404** (migration **016** / API method not deployed), or when **`INTEGRATION_API_BASE_URL`** / AWS stack resolution is unavailable.
 
 **3-Principal CI Matrix:** The CI runs tests against three distinct Cognito principals to validate authorization boundaries:
 
