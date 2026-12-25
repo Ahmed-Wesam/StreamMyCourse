@@ -558,12 +558,38 @@ def test_deploy_dev_sh_dev_lambda_keys_and_no_prod_refs() -> None:
     text = _read_deploy_dev_sh()
     assert "catalog-dev-" in text
     assert "catalog-token-authorizer-dev-" in text
+    assert "StreamMyCourse-BillingFulfillmentRole-dev" in text
     for forbidden in (
-        "BillingFulfillment",
+        "BillingFulfillmentRole-prod",
+        "StreamMyCourse-BillingFulfillment-prod",
         "catalog-prod-",
         "StreamMyCourse-Video-prod",
     ):
         assert forbidden not in text, f"forbidden in deploy-dev.sh: {forbidden!r}"
+
+
+def _deploy_dev_payments_branch(text: str) -> str:
+    match = re.search(r"(?ms)^payments\)\n(.*?)^  ;;", text)
+    assert match, "payments branch missing from deploy-dev.sh"
+    return match.group(1)
+
+
+def test_deploy_dev_sh_payments_does_not_default_shopper_result_url_to_localhost() -> None:
+    """Hosted dev checkout must leave BILLING_SHOPPER_RESULT_URL unset so
+    deploy-payments.sh can resolve StudentSiteUrl from StreamMyCourse-EdgeHosting-dev.
+    An explicit env override is allowed; a localhost default is not.
+    """
+    payments = _deploy_dev_payments_branch(_read_deploy_dev_sh())
+    assert "deploy-payments.sh" in payments
+    assert "http://localhost:5173/billing/result" not in payments
+    assert not re.search(
+        r'BILLING_SHOPPER_RESULT_URL="\$\{BILLING_SHOPPER_RESULT_URL:-https?://localhost',
+        payments,
+    )
+    assert not re.search(
+        r"BILLING_SHOPPER_RESULT_URL=.*localhost",
+        payments,
+    )
 
 
 def test_deploy_backend_yml_tests_dev_before_prod() -> None:

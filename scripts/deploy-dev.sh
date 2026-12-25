@@ -512,9 +512,13 @@ payments)
   if [[ "$CATALOG_LAMBDA_ARN" == "None" ]]; then
     CATALOG_LAMBDA_ARN=""
   fi
-  BILLING_SHOPPER_RESULT_URL="${BILLING_SHOPPER_RESULT_URL:-http://localhost:5173/billing/result}"
   export PAYMENT_PROVIDER="${PAYMENT_PROVIDER:-bank_al_etihad}"
-  export BILLING_SHOPPER_RESULT_URL CATALOG_LAMBDA_ARN
+  # Leave BILLING_SHOPPER_RESULT_URL unset unless already provided, so
+  # deploy-payments.sh can resolve StudentSiteUrl from StreamMyCourse-EdgeHosting-dev.
+  if [[ -n "${BILLING_SHOPPER_RESULT_URL:-}" ]]; then
+    export BILLING_SHOPPER_RESULT_URL
+  fi
+  export CATALOG_LAMBDA_ARN
   # The billing edge has its own CORS list (separate from the API stack). Include the
   # hosted dev subdomain so the browser can call /billing/* from the dev site.
   if [[ -n "${DEV_SITE_ORIGINS:-}" ]]; then
