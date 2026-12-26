@@ -113,9 +113,11 @@ The adapter branches on the envelope's `code`, never on the HTTP status: `code i
 
 ## Follow-ups
 
-- **Webhooks with MLE** — register a CyberSource notification URL once the bank provisions message-level encryption keys; `parse_webhook` becomes the reconciliation path for browsers that never returned.
+- **Webhooks with MLE** — register a CyberSource notification URL once the bank provisions message-level encryption keys; `parse_webhook` becomes the reconciliation path for browsers that never returned. **Decide with written criteria** (see the "Re-evaluating webhooks" table in [`plans/billing-charged-no-access-hardening.md`](../billing-charged-no-access-hardening.md)): MLE availability is the hard gate; REST keys without MLE make `refresh-payment-status` the cheaper option.
 - **`refresh-payment-status`** — implement once REST API keys exist, to settle `pending` rows and to reconcile refunds/voids automatically.
-- **Migration `0006`** is applied on `StreamMyCourse-Dsql-prod` and `StreamMyCourse-Dsql-dev`. Re-apply via [`apply-dsql-schema.py`](../../scripts/apply-dsql-schema.py) only if a cluster is rebuilt.
+- **Migration `0006`** and **`0007`** (`app.checkout_bindings`) are applied on `StreamMyCourse-Dsql-prod` and `StreamMyCourse-Dsql-dev`. Re-apply via [`apply-dsql-schema.py`](../../scripts/apply-dsql-schema.py) only if a cluster is rebuilt.
+- **`0008` — drop `purchases.checkout_jwk`** once `0007` has been live a deploy cycle. The column is a mirror today because both pending-delete statements still read `checkout_jwk IS NULL` to avoid deleting a row that reached the acquirer. Dropping it early re-opens the charged-but-no-access delete path.
+- **Ask Bank al Etihad** which capture-context field, if any, is forwarded to the authorization and visible in the Payments+ back office. Probing showed the wrapper accepts arbitrary fields and drops them, so no merchant reference is provable from the capture context; until answered, reconciliation uses the acquirer-minted `jti` we persist in `purchases.cart_id`.
 - **Retire the remaining `HYPERPAY_*` GitHub secrets** and confirm no `streammycourse/hyperpay/*` secret survives in Secrets Manager.
 
 ## Related

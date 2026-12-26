@@ -143,7 +143,36 @@ FROM app.purchases
 WHERE id = '<purchase-id>';
 ```
 
-`checkout_jwk` is the only durable copy of the checkout key — if it is `NULL` after a session was created, that checkout can never be completed and the student must start a new one.
+`checkout_bindings` holds one row per capture context (migration **`0007`**), so a second `checkout-session` no longer overwrites the first form's key. `checkout-complete` tries the unconsumed bindings newest-first and consumes the one that verified. `purchases.checkout_jwk` is kept as a **mirror** until `0008`, because both pending-delete statements read it to avoid deleting a row that reached the acquirer.
+
+```sql
+SELECT b.id, b.created_at, b.consumed_at, p.status, p.cart_id
+FROM app.checkout_bindings b
+JOIN app.purchases p ON p.id = b.purchase_id
+WHERE b.purchase_id = '<purchase-id>'
+ORDER BY b.created_at DESC;
+```
+
+Unconsumed bindings are capped at **three** per purchase; a fourth concurrent form's token stops verifying (it returns `400`, and the purchase row is still settleable).
+
+---
+
+## Reconciling a charge that never granted access
+
+A `pending` purchase that reached the acquirer is **never deleted** by any code path. If a student says they paid but has no access, this is the query:
+
+```sql
+SELECT id, status, product_type, amount_minor, currency, cart_id, created_at, updated_at
+FROM app.purchases
+WHERE status = 'pending'
+  AND checkout_jwk IS NOT NULL
+  AND updated_at < NOW() - INTERVAL '30 minutes'
+ORDER BY updated_at DESC;
+```
+
+`cart_id` holds the acquirer-minted capture-context **`jti`** (also logged as `checkout_jti=` on `checkout_session_created`). Search the Payments+ back office by that id plus the amount and timestamp, then settle the row by hand or run [`scripts/revoke-purchase.py`](../../scripts/revoke-purchase.py) if it was refunded. A `cart_id` of `NULL` means the capture context carried no `jti`; reconcile by amount + timestamp instead.
+
+**Open question for Bank al Etihad support:** which capture-context field, if any, is forwarded to the authorization and visible in the Payments+ back office. Probing showed the wrapper accepts arbitrary fields (`clientReferenceInformation`, `merchantDefinedInformation`, `invoiceDetails`) and drops them before minting the capture context, so no merchant reference is provable from our side.
 
 ---
 
@@ -152,13 +181,74 @@ WHERE id = '<purchase-id>';
 | Symptom | Cause | Fix |
 |---------|-------|-----|
 | **503 `billing_unconfigured`** on `checkout-session` | Missing token, base URL, capture path, `CATALOG_LAMBDA_ARN`, or `BILLING_SHOPPER_RESULT_URL`; or the acquirer rejected the capture context | Check the Lambda env, then `aws secretsmanager get-secret-value --secret-id streammycourse/bank-al-etihad/prod --query SecretString`. A rejected capture context is logged as `capture context was rejected by the acquirer`. |
-| **503 `billing_unconfigured`** on `checkout-complete` | `checkout_jwk` is `NULL` (binding never persisted), or the purchase row has no amount/currency | Verify migration **0006** is applied and that `checkout-session` logged `checkout_session_created` for this purchase. |
+| **503 `billing_unconfigured`** on `checkout-complete` | The purchase has no usable binding (none persisted, or its JWK is unusable), or the row has no amount/currency | Verify migrations **0006** and **0007** are applied and that `checkout-session` logged `checkout_session_created` (with `checkout_jti=`) for this purchase. |
 | **400 `invalid_result_token`** | Signature, `exp`, `iss`, amount, currency, or token shape failed. All rejections look identical by design so the token leaks nothing. | Confirm the token came from the **same** checkout (a token from purchase A never verifies against B), that the purchase amount/currency match the price, and that the browser clock is not far ahead. `checkout_complete_invalid_token` in the logs marks the attempt. |
 | **409 `already_completed`** | The binding was already consumed — a replay, a double submit, or a lost race | Expected on retry. The purchase is already settled server-side; `/billing/result` shows the real state. Do not try to force a second completion. |
 | **500 `enqueue_failed`** | Verification succeeded and the binding was consumed, but the SQS send failed | **Not retryable from the browser** (a retry reports 409). Replay the event from the `checkout_complete_enqueue_failed` log line, which carries `event_type` and `provider_event_id`. |
 | **Checkout returns 200 but no session** | The wrapper answers **HTTP 200 even on errors**, with `{"code":1,...}` in the body | Branch on `code`, never on HTTP status. The adapter already raises `BillingUnconfiguredError` when `code is not None and code != 0`. |
 | **409 `already_owned`** / **409 `checkout_in_progress`** | Student already owns the product, or a pending checkout row exists | Expected precheck outcomes; the second clears once the first row settles or expires. |
 | **Purchase stuck `pending`** | Shopper closed the tab before `checkout-complete` | No push reconciliation at launch. Confirm the payment in the bank's back office, then settle manually or ask the student to retry — the old binding stays unconsumed. |
+| **Refund issued in the bank portal** | Nothing emits `purchase.revoked` for Bank al Etihad (no refund webhook) | Run [`scripts/revoke-purchase.py`](../../scripts/revoke-purchase.py) — see [Revoking a refunded purchase](#revoking-a-refunded-purchase). Access follows `purchases.status`, so it stops when the row leaves `paid`. |
+
+---
+
+## Revoking a refunded purchase
+
+There is **no refund webhook**. After issuing a refund in the Payments+ back office, an operator
+must revoke access explicitly, or the student keeps the course. The fulfillment worker already
+understands `purchase.revoked`; this script is the only thing that emits it.
+
+```bash
+# 1. Dry run — resolves the row, prints it, enqueues nothing.
+python scripts/revoke-purchase.py --tran-ref '<tranRef from the bank portal>'
+
+# 2. Same command with --confirm to enqueue purchase.revoked.
+python scripts/revoke-purchase.py --tran-ref '<tranRef from the bank portal>' --confirm
+
+# Selector alternative: the purchase UUID from `GET /billing/purchases`.
+python scripts/revoke-purchase.py --purchase-id '<purchase-uuid>' --environment prod --confirm
+```
+
+**Selector:** exactly one of `--tran-ref` or `--purchase-id`. `--environment` defaults to `prod`
+(`prod` or `dev`). The DSQL endpoint and the fulfillment queue URL resolve from the
+`StreamMyCourse-Dsql-{env}` / `StreamMyCourse-Payments-{env}` stack outputs; `DSQL_ENDPOINT` and
+`FULFILLMENT_QUEUE_URL` override them.
+
+**The script refuses, with a non-zero exit and nothing enqueued, when:**
+
+| Refusal | Why |
+|---------|-----|
+| **`--confirm` is absent** | Dry-run default. The resolved row is printed so the operator can check it first. |
+| **`provider_tran_ref` is NULL** | The worker raises `provider_tran_ref is required for purchase.revoked` for a bound user; the event would go straight to the DLQ. Fix the row (or use the purchase id with a bound user whose tran ref exists) before revoking. |
+| **`status` is not `paid`** | `pending` / `failed` / `revoked` rows have no access to take away. |
+| **Neither selector, or both** | A typo in one selector would silently revoke the other. |
+| **`--tran-ref` matches more than one row** | Ambiguous. Re-run with `--purchase-id`. |
+| **No row matches** | Nothing to revoke — re-check the environment and the reference. |
+
+**Event shape** (identical to the edge's, so idempotency collapses a replay):
+
+| Field | Value |
+|-------|-------|
+| `event_type` | `purchase.revoked` |
+| `provider_event_id` | `bank_al_etihad:{tran_ref}:revoked` |
+| `payload_digest` | `sha256` of `bank_al_etihad:{env}:{purchase_id}:{tran_ref}:revoked` — stable, non-secret |
+| `environment` | from the row |
+| `provider_tran_ref` | from the row (never empty — the script refuses first) |
+
+**After running:** the worker applies `paid -> revoked` within about a minute; playback then
+returns non-200 for that course. Confirm with:
+
+```sql
+SELECT id, status, provider_tran_ref, updated_at
+FROM app.purchases
+WHERE provider_tran_ref = '<tranRef>';
+```
+
+If the message lands in the DLQ, the row was not `paid` or had no tran ref by the time the worker
+ran — check the purchase state, fix it, and redrive (see [Fulfillment DLQ triage](#fulfillment-dlq-triage)).
+
+The script is operator-only: it uses the DSQL `admin` role and must never be wired into a Lambda.
+Record the refund reference and the operator name wherever refunds are tracked.
 
 ---
 
@@ -188,10 +278,43 @@ aws lambda get-function-configuration \
 | DLQ | `StreamMyCourse-BillingFulfillment-DLQ-{env}` |
 | Primary queue | `StreamMyCourse-BillingFulfillment-{env}` |
 | Fulfillment Lambda | `StreamMyCourse-BillingFulfillment-{env}` |
+| Redrive Lambda | `StreamMyCourse-BillingRedrive-{env}` (hourly) |
 | DLQ alarm | `StreamMyCourse-BillingFulfillment-DLQ-{env}-Visible` |
+| Unsettleable alarm | `StreamMyCourse-BillingFulfillment-Unsettleable-{env}` |
 | SNS (DLQ + edge errors) | `StreamMyCourse-BillingFulfillment-Alerts-{env}` |
 
-**Alarm:** `ApproximateNumberOfMessagesVisible` on the DLQ **> 0** (5-minute period) -> SNS topic shared with the billing edge error alarm.
+**Alarms:**
+
+- `ApproximateNumberOfMessagesVisible` on the DLQ **> 0** (5-minute period) -> SNS topic shared with the billing edge error alarm.
+- `StreamMyCourse/BillingFulfillment` / `UnsettleableEvent` with dimension `Class=alert` **> 0** -> same topic. This one means an event parsed but its purchase row is gone; retrying cannot help, so it is the "money" alarm.
+
+### Automatic redrive (hourly)
+
+`StreamMyCourse-BillingRedrive-{env}` runs on an EventBridge `rate(1 hour)` rule and asks SQS to move everything from the DLQ back to the primary queue. `ListMessageMoveTasks` history and `TaskHandle` are in the redrive Lambda logs (`/aws/lambda/StreamMyCourse-BillingRedrive-{env}`).
+
+Why it cannot loop: the worker deletes `terminal`/`alert` messages instead of reporting a batch failure (slice 4), so a poison message is consumed once rather than redelivered. A `retry`-class message is the only thing that goes round again, and only after the next hourly run.
+
+**Stop the redrives instantly:** disable the rule (do not delete the stack).
+
+```bash
+aws events disable-rule --name "StreamMyCourse-BillingRedrive-prod-Schedule" --region eu-west-1
+```
+
+### Manual redrive (one-off)
+
+Use this after fixing a transient cause, instead of waiting for the next hour. Dry-run is the default.
+
+```bash
+# Report depths only (no move task)
+./scripts/billing-redrive.sh --env prod
+
+# Start the move task
+./scripts/billing-redrive.sh --env prod --confirm
+```
+
+Both queues are reported **before and after**. The move is asynchronous (SQS caps a redrive task at 36 hours), so the "after" line is a snapshot — confirm progress by watching the primary queue drain and the worker logs. `--confirm` is required; a `--dry-run` never starts a task.
+
+If a move task is already in flight for that queue, SQS rejects the second one and the script/Lambda reports it as success.
 
 ### Triage steps
 
@@ -200,6 +323,7 @@ aws lambda get-function-configuration \
 3. **Correlate** — CloudWatch `/aws/lambda/StreamMyCourse-BillingFulfillment-{env}` at message time; DSQL errors, idempotency, bad payload.
 4. **Classify** — transient (redrive after fix) vs poison (fix parser/code first). Events are idempotent on `bank_al_etihad:{tranRef|purchaseId}:{status}`, so a safe redrive collapses duplicates.
 5. **Student impact** — access follows `purchases`, not queue depth; a DLQ backlog means verified payments have not been applied yet.
+6. **Check the money alarm** — if `UnsettleableEvent` / `Class=alert` fired, a charged purchase may have lost its row; reconcile against the bank portal before redriving.
 
 Optional stack param **`BillingFulfillmentAlertEmail`** subscribes SNS at deploy.
 
@@ -228,7 +352,7 @@ Note that verification failures are **not** Lambda errors: an untrusted token re
 
 - **Webhooks.** No inbound notification route exists; CyberSource webhooks require **message-level encryption** keys provisioned by the bank, which the merchant does not have. A browser that never returns leaves the purchase `pending`.
 - **`refresh-payment-status`.** Needs CyberSource **REST API keys** (separate from the capture-context key), so `checkout-status` never calls the acquirer.
-- **Refunds and voids.** Not auto-reconciled. The fulfillment worker still understands `purchase.revoked`, but nothing emits it for Bank al Etihad — a refund in the bank portal does **not** revoke access; revoke manually and record why.
+- **Refunds and voids.** Not auto-reconciled. The fulfillment worker understands `purchase.revoked`, but **nothing emits it automatically** for Bank al Etihad — a refund in the bank portal does **not** revoke access on its own. Run [`scripts/revoke-purchase.py`](../../scripts/revoke-purchase.py) after every refund (see [Revoking a refunded purchase](#revoking-a-refunded-purchase)); the script refuses without `--confirm` and on a NULL `provider_tran_ref`.
 - **Replay of a lost enqueue.** `500 enqueue_failed` must be replayed by an operator from CloudWatch; the binding is already consumed.
 
 ---
