@@ -404,6 +404,33 @@ Resources:
         - Key: Environment
           Value: !Ref Environment
 
+  # A paid-uniqueness index (uq_purchases_one_paid_*) was violated: two paid rows
+  # for one user+product, i.e. the student was charged twice. Access is already
+  # granted by the first row, so this is not a queue problem — the operator must
+  # refund the second charge in the Payments+ back office.
+  BillingDoubleChargeAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub 'StreamMyCourse-BillingFulfillment-DoubleCharge-${Environment}'
+      AlarmDescription: >-
+        Billing fulfillment detected a double charge (two paid rows for one user and product).
+        Access is already granted; a refund for the second charge is required in the Payments+ back office.
+      Namespace: StreamMyCourse/BillingFulfillment
+      MetricName: DoubleChargeDetected
+      Statistic: Sum
+      Period: 300
+      EvaluationPeriods: 1
+      Threshold: 0
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: notBreaching
+      AlarmActions:
+        - !Ref BillingFulfillmentAlertTopic
+      Tags:
+        - Key: Project
+          Value: StreamMyCourse
+        - Key: Environment
+          Value: !Ref Environment
+
   BillingEdgeErrorAlarm:
     Type: AWS::CloudWatch::Alarm
     Properties:

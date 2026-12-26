@@ -17,6 +17,13 @@ from fulfillment_config import FulfillmentConfig
 
 METRIC_NAMESPACE = "StreamMyCourse/BillingFulfillment"
 UNSETTLEABLE_METRIC = "UnsettleableEvent"
+DOUBLE_CHARGE_METRIC = "DoubleChargeDetected"
+
+#: Paid-uniqueness constraints from ``0001_schema.sql`` (shared prefix
+#: ``uq_purchases_one_paid_``). A violation means two paid rows for one
+#: user+product: a real double charge, not a transient failure.
+COURSE_DOUBLE_CHARGE_CONSTRAINT = "uq_purchases_one_paid_course_per_user_course_env"
+BUNDLE_DOUBLE_CHARGE_CONSTRAINT = "uq_purchases_one_paid_bundle_per_user_env"
 
 
 class _FakeCloudWatch:
@@ -97,6 +104,41 @@ def _unsettleable_log_lines(caplog: pytest.LogCaptureFixture) -> List[str]:
     ]
 
 
+def _double_charge_log_lines(caplog: pytest.LogCaptureFixture) -> List[str]:
+    return [
+        record.getMessage()
+        for record in caplog.records
+        if record.levelno >= logging.ERROR and "double_charge" in record.getMessage()
+    ]
+
+
+def _double_charge_datum(fake: _FakeCloudWatch, index: int = 0) -> Dict[str, Any]:
+    call = fake.calls[index]
+    assert call["Namespace"] == METRIC_NAMESPACE
+    (datum,) = call["MetricData"]
+    assert datum["MetricName"] == DOUBLE_CHARGE_METRIC
+    assert datum["Unit"] == "Count"
+    assert datum["Value"] == 1
+    return datum
+
+
+class IntegrityError(Exception):
+    """Name-compatible stand-in for ``psycopg2.IntegrityError``.
+
+    ``service`` must not import the driver (optional dependency + layering), so
+    it classifies on the message, exactly as it already does for
+    ``PURCHASE_NOT_FOUND_PREFIX``.
+    """
+
+
+def _duplicate_paid_row_message(constraint: str) -> str:
+    """The shape psycopg2 raises for a violated unique index."""
+    return (
+        'duplicate key value violates unique constraint "'
+        f'{constraint}"\nDETAIL:  Key already exists.'
+    )
+
+
 def test_worker_environment_mismatch_is_terminal_not_a_batch_failure(
     monkeypatch: pytest.MonkeyPatch,
     caplog: pytest.LogCaptureFixture,
@@ -163,6 +205,102 @@ def test_worker_purchase_not_found_is_alerted_not_retried(
     assert "msg-alert-1" in lines[0]
 
 
+def test_worker_course_double_charge_is_money_and_alerts_not_retried(
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    cloudwatch: _FakeCloudWatch,
+) -> None:
+    """A paid-uniqueness violation is a MONEY event, not queue churn.
+
+    The first paid row already granted access, so retrying cannot help — but a
+    student has been charged twice and the operator must refund the second
+    charge. It therefore behaves like ``alert`` for retry purposes (deleted once,
+    no batch failure) while publishing a *distinct* metric so the money alarm
+    fires instead of the generic DLQ alarm.
+    """
+    caplog.set_level(logging.ERROR)
+    repo = MagicMock()
+    exc = IntegrityError(_duplicate_paid_row_message(COURSE_DOUBLE_CHARGE_CONSTRAINT))
+    repo.process_event.side_effect = exc
+    body = json.dumps(_event_dict().to_sqs_dict(), separators=(",", ":"))
+
+    result = _run_one_record(monkeypatch, repo=repo, message_id="msg-money-1", body=body)
+
+    assert result == {"batchItemFailures": []}
+    assert service.classify_failure(exc) == service.FAILURE_MONEY
+
+    datum = _double_charge_datum(cloudwatch)
+    assert len(cloudwatch.calls) == 1
+    # No Class dimension: the metric itself is the money signal.
+    assert datum["Dimensions"] == []
+
+    lines = _double_charge_log_lines(caplog)
+    assert len(lines) == 1, lines
+    assert "msg-money-1" in lines[0]
+    assert "c0000000-0000-4000-8000-000000000001" in lines[0]
+    assert "refund" in lines[0].lower()
+    # Not routed through the generic unsettleable path.
+    assert _unsettleable_log_lines(caplog) == []
+
+
+def test_worker_bundle_double_charge_is_money_and_alerts_not_retried(
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    cloudwatch: _FakeCloudWatch,
+) -> None:
+    """The bundle constraint matches on the same ``uq_purchases_one_paid_`` prefix."""
+    caplog.set_level(logging.ERROR)
+    repo = MagicMock()
+    exc = IntegrityError(_duplicate_paid_row_message(BUNDLE_DOUBLE_CHARGE_CONSTRAINT))
+    repo.process_event.side_effect = exc
+    body = json.dumps(
+        _event_dict(
+            provider_event_id="bank_al_etihad:W1:B",
+            product_type="bundle",
+            purchase_id="c0000000-0000-4000-8000-000000000002",
+        ).to_sqs_dict(),
+        separators=(",", ":"),
+    )
+
+    result = _run_one_record(monkeypatch, repo=repo, message_id="msg-money-2", body=body)
+
+    assert result == {"batchItemFailures": []}
+    assert service.classify_failure(exc) == service.FAILURE_MONEY
+
+    datum = _double_charge_datum(cloudwatch)
+    assert datum["Dimensions"] == []
+
+    lines = _double_charge_log_lines(caplog)
+    assert len(lines) == 1, lines
+    assert "msg-money-2" in lines[0]
+    assert "c0000000-0000-4000-8000-000000000002" in lines[0]
+
+
+def test_worker_unrelated_integrity_error_stays_retry(
+    monkeypatch: pytest.MonkeyPatch,
+    cloudwatch: _FakeCloudWatch,
+) -> None:
+    """Only the paid-uniqueness prefix qualifies — a foreign-key violation is transient.
+
+    Misclassifying a genuine transient error as ``money`` would delete the
+    message and lose a payment that could still have been applied.
+    """
+    repo = MagicMock()
+    exc = IntegrityError(
+        'insert or update on table "purchases" violates foreign key constraint '
+        '"purchases_course_id_fkey"\nDETAIL:  Key (course_id)=(c-1) is not present '
+        'in table "courses".'
+    )
+    repo.process_event.side_effect = exc
+    body = json.dumps(_event_dict().to_sqs_dict(), separators=(",", ":"))
+
+    result = _run_one_record(monkeypatch, repo=repo, message_id="msg-fk-1", body=body)
+
+    assert result == {"batchItemFailures": [{"itemIdentifier": "msg-fk-1"}]}
+    assert service.classify_failure(exc) == service.FAILURE_RETRY
+    assert cloudwatch.calls == []
+
+
 def test_classify_failure_distinguishes_terminal_alert_and_retry() -> None:
     assert (
         service.classify_failure(
@@ -184,6 +322,26 @@ def test_classify_failure_distinguishes_terminal_alert_and_retry() -> None:
     # text is still transient.
     assert service.classify_failure(RuntimeError("purchase not found: c0000000")) == (
         service.FAILURE_RETRY
+    )
+    # Money outranks the generic retry fallthrough, and both paid-uniqueness
+    # constraints share the ``uq_purchases_one_paid_`` prefix.
+    for constraint in (
+        COURSE_DOUBLE_CHARGE_CONSTRAINT,
+        BUNDLE_DOUBLE_CHARGE_CONSTRAINT,
+    ):
+        assert (
+            service.classify_failure(IntegrityError(_duplicate_paid_row_message(constraint)))
+            == service.FAILURE_MONEY
+        )
+    # The environment gate still wins: it is decided before any driver error.
+    assert (
+        service.classify_failure(
+            IntegrityError(
+                "billing fulfillment environment mismatch: message='prod' deployment='dev' "
+                + COURSE_DOUBLE_CHARGE_CONSTRAINT
+            )
+        )
+        == service.FAILURE_TERMINAL
     )
 
 

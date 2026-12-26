@@ -117,6 +117,44 @@ def test_payments_stack_alarms_on_unsettleable_events() -> None:
     assert "StreamMyCourse-BillingFulfillment-Unsettleable-${Environment}" in block
 
 
+def test_payments_stack_alarms_on_double_charges_as_money() -> None:
+    """A paid-uniqueness violation is a money event, not DLQ noise.
+
+    Access is already granted by the first paid row, so the second charge is
+    purely a refund task for the operator — it must page on its own metric
+    instead of sharing the generic DLQ alarm with transient failures.
+    """
+    text = _payments_stack_text()
+    block = _resource_block(text, "BillingDoubleChargeAlarm", "BillingEdgeErrorAlarm")
+    assert f"Namespace: {_NAMESPACE}" in block
+    assert "MetricName: DoubleChargeDetected" in block
+    assert "Statistic: Sum" in block
+    assert "ComparisonOperator: GreaterThanThreshold" in block
+    assert "TreatMissingData: notBreaching" in block
+    assert "AlarmActions:" in block
+    assert "BillingFulfillmentAlertTopic" in block
+    assert "StreamMyCourse-BillingFulfillment-DoubleCharge-${Environment}" in block
+    # The description has to tell the operator what to do: refund the second charge.
+    description = block[block.index("AlarmDescription:") : block.index("Namespace:")]
+    assert "refund" in description.lower()
+
+
+def test_payments_stack_double_charge_alarm_is_separate_from_unsettleable() -> None:
+    """The two alarms must key on different metrics, or the money signal is lost."""
+    text = _payments_stack_text()
+    unsettleable = _resource_block(
+        text, "BillingFulfillmentUnsettleableAlarm", "BillingDoubleChargeAlarm"
+    )
+    double_charge = _resource_block(
+        text, "BillingDoubleChargeAlarm", "BillingEdgeErrorAlarm"
+    )
+    assert "MetricName: UnsettleableEvent" in unsettleable
+    assert "DoubleChargeDetected" not in unsettleable
+    assert "MetricName: DoubleChargeDetected" in double_charge
+    # No Class dimension: every occurrence is a double charge, whatever the product.
+    assert "Name: Class" not in double_charge
+
+
 def test_deploy_payments_packages_and_passes_redrive_code_key() -> None:
     script = (
         Path(__file__).resolve().parents[3] / "scripts" / "deploy-payments.sh"

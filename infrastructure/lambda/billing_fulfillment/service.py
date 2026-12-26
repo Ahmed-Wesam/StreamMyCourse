@@ -14,6 +14,7 @@ logger = logging.getLogger(__name__)
 #: Failure classes for a record that could not be processed (see ``classify_failure``).
 FAILURE_TERMINAL = "terminal"
 FAILURE_ALERT = "alert"
+FAILURE_MONEY = "money"
 FAILURE_RETRY = "retry"
 
 #: Marker the worker puts on the exception it raises for a cross-environment event.
@@ -21,6 +22,12 @@ ENVIRONMENT_MISMATCH_PREFIX = "billing fulfillment environment mismatch"
 
 #: Raised by ``fulfillment_repo`` when the purchase row an event targets is gone.
 PURCHASE_NOT_FOUND_PREFIX = "purchase not found"
+
+#: Shared prefix of the paid-uniqueness indexes (``0001_schema.sql``):
+#: ``uq_purchases_one_paid_course_per_user_course_env`` and
+#: ``uq_purchases_one_paid_bundle_per_user_env``. A violation means a second
+#: paid row for one user+product, i.e. the student was charged twice.
+DOUBLE_CHARGE_CONSTRAINT_PREFIX = "uq_purchases_one_paid_"
 
 
 @dataclass(frozen=True)
@@ -62,12 +69,23 @@ def classify_failure(exc: BaseException) -> str:
     - ``alert``: the event parsed but its target row is gone. Retrying cannot
       help, yet it may mean a charged purchase lost its row, so an operator has
       to see it — hence "terminal for retry, loud for humans".
+    - ``money``: a paid-uniqueness index was violated, so two paid rows exist for
+      one user+product. Access is already granted by the first row and retrying
+      can never succeed, but the second charge must be **refunded** — it is a
+      money event, not queue noise, so the worker alerts on its own metric.
     - ``retry``: everything else (transient DB/network faults) keeps today's
       behaviour of reporting a batch item failure.
+
+    The decision is made from the message alone: ``psycopg2`` is optional in this
+    package (and importing a driver here would cross the service boundary), so a
+    driver error is recognised by its constraint name — the same technique
+    already used for ``PURCHASE_NOT_FOUND_PREFIX``.
     """
     message = str(exc)
     if message.startswith(ENVIRONMENT_MISMATCH_PREFIX):
         return FAILURE_TERMINAL
     if isinstance(exc, ValueError) and message.startswith(PURCHASE_NOT_FOUND_PREFIX):
         return FAILURE_ALERT
+    if DOUBLE_CHARGE_CONSTRAINT_PREFIX in message:
+        return FAILURE_MONEY
     return FAILURE_RETRY

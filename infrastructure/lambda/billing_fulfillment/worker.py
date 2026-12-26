@@ -16,6 +16,7 @@ from fulfillment_config import FulfillmentConfig, load_fulfillment_config
 from fulfillment_repo import get_cached_repository
 from service import (
     ENVIRONMENT_MISMATCH_PREFIX,
+    FAILURE_MONEY,
     FAILURE_RETRY,
     FulfillmentRepository,
     classify_failure,
@@ -28,6 +29,9 @@ logger.setLevel(os.environ.get("LOG_LEVEL", "INFO").upper())
 
 METRIC_NAMESPACE = "StreamMyCourse/BillingFulfillment"
 UNSETTLEABLE_METRIC = "UnsettleableEvent"
+#: A paid-uniqueness violation: two paid rows for one user+product. Access is
+#: already granted by the first, so the only remaining action is a refund.
+DOUBLE_CHARGE_METRIC = "DoubleChargeDetected"
 
 _config_loader = load_fulfillment_config
 _repo_factory = get_cached_repository
@@ -50,15 +54,24 @@ def _cloudwatch_client() -> Any:
     return _cloudwatch
 
 
-def _emit_unsettleable_metric(failure_class: str) -> None:
-    """Publish one ``UnsettleableEvent`` count so the alarm can key on the class."""
+def _publish_count_metric(
+    metric_name: str,
+    dimensions: List[Dict[str, str]],
+    *,
+    context: str = "",
+) -> None:
+    """Publish one count so an alarm can key on it.
+
+    A metrics outage must never decide a message's fate, so failures are logged
+    and swallowed.
+    """
     try:
         _cloudwatch_client().put_metric_data(
             Namespace=METRIC_NAMESPACE,
             MetricData=[
                 {
-                    "MetricName": UNSETTLEABLE_METRIC,
-                    "Dimensions": [{"Name": "Class", "Value": failure_class}],
+                    "MetricName": metric_name,
+                    "Dimensions": dimensions,
                     "Unit": "Count",
                     "Value": 1,
                 }
@@ -66,12 +79,30 @@ def _emit_unsettleable_metric(failure_class: str) -> None:
         )
     except Exception:
         logger.warning(
-            "billing_fulfillment metric_publish_failed namespace=%s metric=%s class=%s",
+            "billing_fulfillment metric_publish_failed namespace=%s metric=%s %s",
             METRIC_NAMESPACE,
-            UNSETTLEABLE_METRIC,
-            failure_class,
+            metric_name,
+            context,
             exc_info=True,
         )
+
+
+def _emit_unsettleable_metric(failure_class: str) -> None:
+    """Publish one ``UnsettleableEvent`` count so the alarm can key on the class."""
+    _publish_count_metric(
+        UNSETTLEABLE_METRIC,
+        [{"Name": "Class", "Value": failure_class}],
+        context=f"class={failure_class}",
+    )
+
+
+def _emit_double_charge_metric() -> None:
+    """Publish one ``DoubleChargeDetected`` count for the money alarm.
+
+    No ``Class`` dimension: every occurrence is a double charge, and the money
+    alarm must see the sum across products.
+    """
+    _publish_count_metric(DOUBLE_CHARGE_METRIC, [])
 
 
 def _parse_record_body(body: str) -> BillingDomainEvent:
@@ -127,6 +158,23 @@ def _load_runtime() -> tuple[FulfillmentConfig, FulfillmentRepository]:
     return config, _repo_factory(config)
 
 
+def _identifiers_from_record(record: Dict[str, Any]) -> str:
+    """Best-effort purchase/event identifiers for a failure log line.
+
+    The record failed before or during parsing, so this must never raise.
+    """
+    try:
+        data = json.loads(record.get("body") or "{}")
+    except Exception:
+        return "purchase_id=unknown provider_event_id=unknown"
+    if not isinstance(data, dict):
+        return "purchase_id=unknown provider_event_id=unknown"
+    return (
+        f"purchase_id={data.get('purchase_id') or 'unknown'} "
+        f"provider_event_id={data.get('provider_event_id') or 'unknown'}"
+    )
+
+
 def _process_records(
     records: List[Dict[str, Any]],
     *,
@@ -147,6 +195,22 @@ def _process_records(
                 )
                 if message_id:
                     failures.append({"itemIdentifier": message_id})
+                continue
+            if failure_class == FAILURE_MONEY:
+                # A double charge: two paid rows for one user+product. Access is
+                # already granted by the first row, so there is nothing to retry —
+                # an operator has to refund the second charge. Deleted once (no
+                # batch failure) and alerted on its own metric, never the generic
+                # unsettleable one.
+                logger.error(
+                    "billing_fulfillment double_charge_detected message_id=%s %s "
+                    "error=%s refund_required=true",
+                    message_id,
+                    _identifiers_from_record(record),
+                    exc,
+                    exc_info=True,
+                )
+                _emit_double_charge_metric()
                 continue
             # Terminal/alert: omitting the message from batchItemFailures makes the
             # scheduled-poll path delete it once, so it stops redelivering (and,
