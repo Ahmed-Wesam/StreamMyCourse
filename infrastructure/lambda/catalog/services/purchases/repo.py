@@ -264,12 +264,18 @@ WHERE id = %s::uuid
 RETURNING id::text
 """
 
+# ``checkout_jwk`` is read only to keep an **older** edge working during a deploy that
+# ships this catalog before the edge code (see the deploy ordering in
+# ``scripts/deploy-backend.sh``): that edge knows the pre-``bindings`` ``load`` shape and
+# verifies against a single ``checkoutJwk``. It is the same mirror ``persist`` writes, and
+# the row is already scoped by ``user_sub``, so this exposes nothing new.
 _GET_PURCHASE_CHECKOUT_STATE_FOR_USER_SQL = """
 SELECT
     amount_minor,
     currency,
     status,
-    (checkout_consumed_at IS NOT NULL) AS consumed
+    (checkout_consumed_at IS NOT NULL) AS consumed,
+    checkout_jwk
 FROM purchases
 WHERE id = %s::uuid
   AND user_sub = %s
@@ -848,6 +854,11 @@ class PurchaseRdsRepository:
         ``None`` means the purchase is unknown *or* belongs to someone else — the two
         are deliberately indistinguishable. The join on ``purchases`` is what enforces
         that, so a foreign purchase reads no bindings at all.
+
+        ``checkout_jwk`` is the legacy single-key mirror, returned alongside ``bindings``
+        so an **older** edge — one that predates the ``bindings`` list and the ``settle``
+        op — still verifies during a catalog-first deploy window. ``None`` when the mirror
+        is NULL; the caller omits the key then, so no ``None`` ever reaches the edge.
         """
         normalized_sub = (user_sub or "").strip()
         pid = (purchase_id or "").strip()
@@ -860,7 +871,7 @@ class PurchaseRdsRepository:
         row = cur.fetchone()
         if row is None:
             return None
-        amount_minor, currency, status, consumed = row
+        amount_minor, currency, status, consumed, mirror_jwk = row
         cur.execute(
             _LIST_UNCONSUMED_CHECKOUT_BINDINGS_SQL,
             (
@@ -888,13 +899,18 @@ class PurchaseRdsRepository:
             #     issued, so the caller must not be told its token is simply wrong.
             cur.execute(_ANY_CHECKOUT_BINDING_SQL, (pid,))
             already_consumed = cur.fetchone() is not None
-        return {
+        result: dict[str, Any] = {
             "bindings": bindings,
             "amount_minor": int(amount_minor),
             "currency": str(currency),
             "status": str(status),
             "consumed": bool(consumed) or already_consumed,
         }
+        legacy_jwk = _jsonb_to_dict(mirror_jwk)
+        if legacy_jwk is not None:
+            # Additive, read-only compatibility for an edge that predates ``bindings``.
+            result["checkout_jwk"] = legacy_jwk
+        return result
 
     def consume_checkout_binding_for_user(
         self,

@@ -365,7 +365,7 @@ class TestBindingCap:
 class TestLoadCheckoutBindings:
     def test_load_returns_unconsumed_bindings_newest_first(self) -> None:
         svc, _repo, conn = _service()
-        conn.cursor_obj.fetchone_results = [(50_000, "JOD", "pending", False)]
+        conn.cursor_obj.fetchone_results = [(50_000, "JOD", "pending", False, None)]
         conn.cursor_obj.fetchall_results = [
             [(OLDER_BINDING_ID, OLDER_CHECKOUT_JWK), (BINDING_ID, CHECKOUT_JWK)]
         ]
@@ -408,7 +408,7 @@ class TestLoadCheckoutBindings:
 
     def test_load_returns_empty_bindings_for_purchase_without_one(self) -> None:
         svc, _repo, conn = _service()
-        conn.cursor_obj.fetchone_results = [(50_000, "JOD", "pending", False)]
+        conn.cursor_obj.fetchone_results = [(50_000, "JOD", "pending", False, None)]
         conn.cursor_obj.fetchall_results = [[]]
 
         result = svc.load_checkout_bindings(USER_SUB, purchase_id=PURCHASE_ID)
@@ -419,7 +419,7 @@ class TestLoadCheckoutBindings:
     def test_load_reports_the_purchase_settle_flag(self) -> None:
         """``purchases.checkout_consumed_at`` stays the 409 source of truth."""
         svc, _repo, conn = _service()
-        conn.cursor_obj.fetchone_results = [(150_000, "JOD", "paid", True)]
+        conn.cursor_obj.fetchone_results = [(150_000, "JOD", "paid", True, None)]
         conn.cursor_obj.fetchall_results = [[]]
 
         result = svc.load_checkout_bindings(USER_SUB, purchase_id=PURCHASE_ID)
@@ -442,7 +442,7 @@ class TestLoadCheckoutBindings:
         so without this the retry would look like a purchase that never had a form.
         """
         svc, _repo, conn = _service()
-        conn.cursor_obj.fetchone_results = [(50_000, "JOD", "pending", False), (1,)]
+        conn.cursor_obj.fetchone_results = [(50_000, "JOD", "pending", False, None), (1,)]
         conn.cursor_obj.fetchall_results = [[]]
 
         result = svc.load_checkout_bindings(USER_SUB, purchase_id=PURCHASE_ID)
@@ -464,7 +464,7 @@ class TestLoadCheckoutBindings:
         ``409 already_completed``.
         """
         svc, _repo, conn = _service()
-        conn.cursor_obj.fetchone_results = [(50_000, "JOD", "pending", False), (1,)]
+        conn.cursor_obj.fetchone_results = [(50_000, "JOD", "pending", False, None), (1,)]
         conn.cursor_obj.fetchall_results = [[(BINDING_ID, None)]]
 
         result = svc.load_checkout_bindings(USER_SUB, purchase_id=PURCHASE_ID)
@@ -475,17 +475,51 @@ class TestLoadCheckoutBindings:
     def test_load_does_not_probe_consumed_bindings_when_one_is_still_unconsumed(self) -> None:
         """The extra probe is only for the empty-list case, not the hot path."""
         svc, _repo, conn = _service()
-        conn.cursor_obj.fetchone_results = [(50_000, "JOD", "pending", False)]
+        conn.cursor_obj.fetchone_results = [(50_000, "JOD", "pending", False, None)]
         conn.cursor_obj.fetchall_results = [[(BINDING_ID, CHECKOUT_JWK)]]
 
         svc.load_checkout_bindings(USER_SUB, purchase_id=PURCHASE_ID)
 
         assert _statements(conn, "select 1") == []
 
+    def test_load_returns_the_legacy_checkout_jwk_mirror(self) -> None:
+        """Deploy-order compatibility (flaw 16): an *old* edge still reads ``checkoutJwk``.
+
+        ``bindings`` and the ``settle`` op landed together, so a new edge pointed at an
+        old catalog fails every completion with a hard ``503``. The reverse window — a
+        catalog deployed before the edge — is survivable only if the catalog still
+        answers the pre-``bindings`` shape, so the ``purchases.checkout_jwk`` mirror
+        (which ``persist`` keeps writing) is returned alongside the list.
+        """
+        svc, _repo, conn = _service()
+        conn.cursor_obj.fetchone_results = [
+            (50_000, "JOD", "pending", False, CHECKOUT_JWK)
+        ]
+        conn.cursor_obj.fetchall_results = [[(BINDING_ID, CHECKOUT_JWK)]]
+
+        result = svc.load_checkout_bindings(USER_SUB, purchase_id=PURCHASE_ID)
+
+        assert result["checkoutJwk"] == CHECKOUT_JWK
+        # The mirror rides on the existing user_sub-scoped read: no second query, and no
+        # way to reach another student's key.
+        state_sql, state_params = _only(conn, "select amount_minor")
+        assert "checkout_jwk" in _sql_compact(state_sql)
+        assert state_params == (PURCHASE_ID, USER_SUB, "dev")
+
+    def test_load_omits_the_legacy_checkout_jwk_when_the_mirror_is_null(self) -> None:
+        """No mirror means no key at all — never ``None`` under the legacy field name."""
+        svc, _repo, conn = _service()
+        conn.cursor_obj.fetchone_results = [(50_000, "JOD", "pending", False, None)]
+        conn.cursor_obj.fetchall_results = [[]]
+
+        result = svc.load_checkout_bindings(USER_SUB, purchase_id=PURCHASE_ID)
+
+        assert "checkoutJwk" not in result
+
     def test_load_normalizes_jsonb_returned_as_text(self) -> None:
         """Some drivers hand back ``jsonb`` as text; the edge must still get an object."""
         svc, _repo, conn = _service()
-        conn.cursor_obj.fetchone_results = [(50_000, "JOD", "pending", False)]
+        conn.cursor_obj.fetchone_results = [(50_000, "JOD", "pending", False, None)]
         conn.cursor_obj.fetchall_results = [[(BINDING_ID, json.dumps(CHECKOUT_JWK))]]
 
         result = svc.load_checkout_bindings(USER_SUB, purchase_id=PURCHASE_ID)

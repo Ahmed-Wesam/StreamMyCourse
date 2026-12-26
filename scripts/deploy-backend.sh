@@ -368,43 +368,19 @@ fi
 _export_dsql_for_payments
 
 # Billing edge + fulfillment queue (WS2). Override all three to skip payments stack redeploy.
+#
+# The redeploy itself used to run **here**, i.e. before the catalog. That is the flaw-16
+# window: the payments stack ships the *edge* code, and the edge can only talk to a catalog
+# that already answers the ``bindings`` list and the ``settle`` op (both landed in
+# 43a2653). The deploy now runs after the catalog-first "phase A" pass below.
 BILLING_EDGE_ARN="${BILLING_EDGE_LAMBDA_ARN:-}"
 BILLING_QUEUE_URL="${BILLING_FULFILLMENT_QUEUE_URL:-}"
 BILLING_QUEUE_ARN="${BILLING_FULFILLMENT_QUEUE_ARN:-}"
-if [[ -z "$BILLING_EDGE_ARN" || -z "$BILLING_QUEUE_URL" || -z "$BILLING_QUEUE_ARN" ]]; then
-  PAY_SCRIPT="${ROOT}/scripts/deploy-payments.sh"
-  chmod +x "$PAY_SCRIPT"
-  export BILLING_FULFILLMENT_ALERT_EMAIL="${BILLING_FULFILLMENT_ALERT_EMAIL:-}"
-  "$PAY_SCRIPT" "$ENV" "$REGION" "$ARTIFACT_BUCKET" "$SUFFIX"
-  PAYMENTS_STACK="StreamMyCourse-Payments-${ENV}"
-  BILLING_EDGE_ARN="$(aws cloudformation describe-stacks \
-    --stack-name "$PAYMENTS_STACK" \
-    --region "$REGION" \
-    --query 'Stacks[0].Outputs[?OutputKey==`BillingEdgeLambdaArn`].OutputValue' \
-    --output text)"
-  BILLING_QUEUE_URL="$(aws cloudformation describe-stacks \
-    --stack-name "$PAYMENTS_STACK" \
-    --region "$REGION" \
-    --query 'Stacks[0].Outputs[?OutputKey==`BillingFulfillmentQueueUrl`].OutputValue' \
-    --output text)"
-  BILLING_QUEUE_ARN="$(aws cloudformation describe-stacks \
-    --stack-name "$PAYMENTS_STACK" \
-    --region "$REGION" \
-    --query 'Stacks[0].Outputs[?OutputKey==`BillingFulfillmentQueueArn`].OutputValue' \
-    --output text)"
-  if [[ -z "$BILLING_EDGE_ARN" || "$BILLING_EDGE_ARN" == "None" \
-    || -z "$BILLING_QUEUE_URL" || "$BILLING_QUEUE_URL" == "None" \
-    || -z "$BILLING_QUEUE_ARN" || "$BILLING_QUEUE_ARN" == "None" ]]; then
-    echo "Failed to read payments stack outputs (edge ARN / fulfillment queue URL / ARN)" >&2
-    exit 1
-  fi
-fi
 
 BILLING_PARAM_OVERRIDES=()
 if [[ -n "${BILLING_EDGE_ARN:-}" ]]; then
   BILLING_PARAM_OVERRIDES=("BillingEdgeLambdaArn=${BILLING_EDGE_ARN}")
 fi
-
 echo "Deploying API stack: $API_STACK (video bucket: $VIDEO_BUCKET, video provider: $VIDEO_PROVIDER)"
 # JWT audience validation in the TOKEN authorizer must accept every app client that mints
 AUTH_STACK_NAME="StreamMyCourse-Auth-${ENV}"
@@ -566,14 +542,56 @@ _deploy_api_stack() {
     "${DSQL_PARAM_OVERRIDES[@]}"
 }
 
+# --- Catalog first, edge second (flaw 16) -------------------------------------
+# ``deploy-payments.sh`` ships the billing *edge* code; ``_deploy_api_stack`` ships the
+# *catalog*. ``checkout-complete`` reads the per-checkout bindings through the catalog
+# (``billing.checkout_binding``), and both the ``bindings`` list and the ``settle`` op
+# landed in one commit (43a2653). An edge deployed against a catalog that predates them
+# fails every completion with a hard 503, so the catalog must go first.
+#
+# Safe on a redeploy: ``aws cloudformation deploy`` keeps the previous value of every
+# parameter it is not passed, so this pass inherits the BillingEdgeLambdaArn the stack
+# already has (the same mechanism the optional DsqlClusterArn step relies on). On a FIRST
+# deploy there is no ARN yet, the billing routes are not created, and the "wire billing
+# edge" pass below is what creates them — that is why the second call is not optional.
+_deploy_api_stack "phase A"
+
 _export_dsql_for_payments
 PAY_SCRIPT="${ROOT}/scripts/deploy-payments.sh"
 chmod +x "$PAY_SCRIPT"
 export BILLING_FULFILLMENT_ALERT_EMAIL="${BILLING_FULFILLMENT_ALERT_EMAIL:-}"
-echo "Pre-API: updating payments stack for DSQL fulfillment (auth already on DSQL)"
-"$PAY_SCRIPT" "$ENV" "$REGION" "$ARTIFACT_BUCKET" "$SUFFIX"
-
-_deploy_api_stack "phase A"
+if [[ -z "$BILLING_EDGE_ARN" || -z "$BILLING_QUEUE_URL" || -z "$BILLING_QUEUE_ARN" ]]; then
+  echo "Post-catalog: updating payments stack for DSQL fulfillment (auth already on DSQL)"
+  "$PAY_SCRIPT" "$ENV" "$REGION" "$ARTIFACT_BUCKET" "$SUFFIX"
+  PAYMENTS_STACK="StreamMyCourse-Payments-${ENV}"
+  BILLING_EDGE_ARN="$(aws cloudformation describe-stacks \
+    --stack-name "$PAYMENTS_STACK" \
+    --region "$REGION" \
+    --query 'Stacks[0].Outputs[?OutputKey==`BillingEdgeLambdaArn`].OutputValue' \
+    --output text)"
+  BILLING_QUEUE_URL="$(aws cloudformation describe-stacks \
+    --stack-name "$PAYMENTS_STACK" \
+    --region "$REGION" \
+    --query 'Stacks[0].Outputs[?OutputKey==`BillingFulfillmentQueueUrl`].OutputValue' \
+    --output text)"
+  BILLING_QUEUE_ARN="$(aws cloudformation describe-stacks \
+    --stack-name "$PAYMENTS_STACK" \
+    --region "$REGION" \
+    --query 'Stacks[0].Outputs[?OutputKey==`BillingFulfillmentQueueArn`].OutputValue' \
+    --output text)"
+  if [[ -z "$BILLING_EDGE_ARN" || "$BILLING_EDGE_ARN" == "None" \
+    || -z "$BILLING_QUEUE_URL" || "$BILLING_QUEUE_URL" == "None" \
+    || -z "$BILLING_QUEUE_ARN" || "$BILLING_QUEUE_ARN" == "None" ]]; then
+    echo "Failed to read payments stack outputs (edge ARN / fulfillment queue URL / ARN)" >&2
+    exit 1
+  fi
+  BILLING_PARAM_OVERRIDES=("BillingEdgeLambdaArn=${BILLING_EDGE_ARN}")
+fi
+# Second pass over the same template, always run: it attaches /billing/* to the edge ARN
+# above (HasBillingEdgeLambdaArn gates those routes). Not optional — on a FIRST deploy
+# "phase A" had no ARN to wire, and the environment-override path above skipped the deploy
+# that would otherwise have supplied one.
+_deploy_api_stack "wire billing edge"
 
 API_ENDPOINT="$(aws cloudformation describe-stacks \
   --stack-name "$API_STACK" \

@@ -136,11 +136,16 @@ class PurchaseCheckoutService:
 
         ``not_found`` covers a foreign purchase: the caller must not be able to tell it
         apart from a purchase that does not exist.
+
+        ``checkoutJwk`` is the legacy single-key field, carried only when the
+        ``purchases.checkout_jwk`` mirror still holds one. It exists so an edge deployed
+        *before* this catalog keeps working during a catalog-first deploy window; the
+        key is omitted rather than sent as ``None`` when there is no mirror.
         """
         loaded = self._repo.get_checkout_bindings_for_user(user_sub, purchase_id)
         if loaded is None:
             return {"blockReason": "not_found"}
-        return {
+        result: Dict[str, Any] = {
             "bindings": [
                 {
                     "bindingId": binding["binding_id"],
@@ -153,6 +158,10 @@ class PurchaseCheckoutService:
             "consumed": loaded["consumed"],
             "status": loaded["status"],
         }
+        legacy_jwk = loaded.get("checkout_jwk")
+        if isinstance(legacy_jwk, dict) and legacy_jwk:
+            result["checkoutJwk"] = legacy_jwk
+        return result
 
     def consume_checkout_binding(
         self,

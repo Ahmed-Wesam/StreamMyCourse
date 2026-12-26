@@ -106,7 +106,12 @@ class PurchaseRepositoryPort(Protocol):
         user_sub: str,
         purchase_id: str,
     ) -> dict | None:
-        """Unconsumed bindings newest-first plus amount/currency/status/consumed; ``None`` if foreign."""
+        """Unconsumed bindings newest-first plus amount/currency/status/consumed; ``None`` if foreign.
+
+        Also carries the legacy ``checkout_jwk`` key (the ``purchases.checkout_jwk``
+        mirror) when one exists, so a billing edge deployed *before* this catalog can
+        still verify during a catalog-first deploy window. Read-only compatibility.
+        """
         ...
 
     def consume_checkout_binding_for_user(

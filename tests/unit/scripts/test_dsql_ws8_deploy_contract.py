@@ -25,8 +25,24 @@ def test_workflow_auth_before_deploy_backend() -> None:
     assert auth_pos < deploy_pos
 
 
-def test_deploy_backend_payments_before_api_on_prod_dsql() -> None:
+def test_deploy_backend_api_before_payments_on_prod_dsql() -> None:
+    """DSQL outputs are resolved before the payments deploy; the catalog ships first.
+
+    This test used to assert the inverse (payments before the API stack). That order was
+    the flaw-16 window: ``deploy-payments.sh`` ships the billing edge, whose
+    ``checkout-complete`` needs a catalog that already answers the ``bindings`` list and
+    the ``settle`` op. The DSQL invariant it also protected — payments never deploys
+    without resolved cluster outputs — is asserted on its own below.
+    """
     sh = (_REPO / "scripts/deploy-backend.sh").read_text(encoding="utf-8")
-    pre_api = sh.index("Pre-API: updating payments stack")
     api_deploy = sh.index('_deploy_api_stack "phase A"')
-    assert pre_api < api_deploy
+    payments_deploy = sh.index('"$PAY_SCRIPT" "$ENV" "$REGION" "$ARTIFACT_BUCKET" "$SUFFIX"')
+    assert api_deploy < payments_deploy
+
+
+def test_deploy_backend_resolves_dsql_before_payments() -> None:
+    """The payments stack cannot deploy without DSQL_ENDPOINT / DSQL_CLUSTER_ARN."""
+    sh = (_REPO / "scripts/deploy-backend.sh").read_text(encoding="utf-8")
+    dsql_resolve = sh.index("_export_dsql_for_payments\nPAY_SCRIPT=")
+    payments_deploy = sh.index('"$PAY_SCRIPT" "$ENV" "$REGION" "$ARTIFACT_BUCKET" "$SUFFIX"')
+    assert dsql_resolve < payments_deploy
