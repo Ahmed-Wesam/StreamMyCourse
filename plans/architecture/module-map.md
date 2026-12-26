@@ -110,10 +110,10 @@ Related ADRs: [0011 video provider / Kinescope](./adr-0011-video-provider-port-k
 | File | Layer | Notes |
 |------|-------|------|
 | `service.py` | Domain | `CourseAccessService.has_course_access` — signed-in access to published courses until payments return; owner/admin bypass |
-| `checkout_service.py` / `manage_service.py` | Application | Checkout precheck; Bank al Etihad binding (`persist_checkout_binding` / `load_checkout_binding` / `consume_checkout_binding`); bundle/course price manage |
+| `checkout_service.py` / `manage_service.py` | Application | Checkout precheck; Bank al Etihad bindings (`persist_checkout_binding` / `load_checkout_bindings` / `consume_checkout_binding` / `settle_checkout_purchase`); bundle/course price manage |
 | `controller.py` | HTTP adapter | `POST /billing/checkout-session`, `GET /billing/bundle`, `GET /billing/purchases`, price/bundle PATCH routes |
-| `internal_checkout.py` | Internal | `billing.checkout` / `billing.checkout_status` / `billing.rollback_checkout` and `billing.checkout_binding` (ops `persist` / `load` / `consume`) — invoked by the billing edge, which has no DB access |
-| `repo.py` | Persistence | `purchases` (incl. `checkout_jwk` / `checkout_consumed_at`), `bundle_offers`, course price; checkout **`run_transaction`** + user-row lock; batched delete for user delete (**200**) |
+| `internal_checkout.py` | Internal | `billing.checkout` / `billing.checkout_status` / `billing.rollback_checkout` and `billing.checkout_binding` (ops `persist` / `load` / `consume` / `settle`) — invoked by the billing edge, which has no DB access |
+| `repo.py` | Persistence | `purchases` (incl. `checkout_jwk` / `checkout_consumed_at`), `checkout_bindings` (one row per capture context; capped at 3 unconsumed), `bundle_offers`, course price; checkout **`run_transaction`** + user-row lock; batched delete for user delete (**200**) |
 | `ports.py` / `models.py` | Contracts / domain | Purchase repository Protocol and models |
 
 **Supersedes** subscription module / `access-policy-v1` subscription rules (ADR 0013).

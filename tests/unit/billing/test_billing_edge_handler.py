@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 from typing import Any, Dict
 
 import pytest
@@ -12,13 +13,15 @@ from billing._imports import billing_handler
 from catalog_invoke import CatalogInvokeError
 from edge_config import BillingEdgeConfig
 from providers.bank_al_etihad_adapter import InvalidResultTokenError
-from providers.mock_adapter import MOCK_CHECKOUT_JWK, MockPaymentAdapter
+from providers.mock_adapter import MOCK_CHECKOUT_JTI, MOCK_CHECKOUT_JWK, MockPaymentAdapter
 from providers.port import BillingUnconfiguredError, CheckoutCompletion, CheckoutSessionResult
 from queue_shim import EnqueueError
 
 _QUEUE_URL = "https://sqs.eu-west-1.amazonaws.com/1/test-queue"
 _COURSE_ID = "b0000000-0000-4000-8000-000000000001"
 _PURCHASE_ID = "c0000000-0000-4000-8000-000000000001"
+_BINDING_ID = "d0000000-0000-4000-8000-000000000001"
+_OLDER_BINDING_ID = "d0000000-0000-4000-8000-000000000002"
 _USER_SUB = "student-sub-1"
 _SHOPPER_RESULT_URL = "https://student.example.com/billing/result"
 _RESULT_JWT = "header.payload.signature"
@@ -104,9 +107,14 @@ def _checkout_complete_event(**overrides: Any) -> Dict[str, Any]:
     return evt
 
 
-def _loaded_binding(**overrides: Any) -> Dict[str, Any]:
+def _binding(binding_id: str, checkout_jwk: Dict[str, Any]) -> Dict[str, Any]:
+    return {"bindingId": binding_id, "checkoutJwk": checkout_jwk}
+
+
+def _loaded_bindings(**overrides: Any) -> Dict[str, Any]:
+    """Catalog ``load`` result: unconsumed bindings newest-first plus the settle flag."""
     payload: Dict[str, Any] = {
-        "checkoutJwk": MOCK_CHECKOUT_JWK,
+        "bindings": [_binding(_BINDING_ID, MOCK_CHECKOUT_JWK)],
         "amountMinor": 50_000,
         "currency": "JOD",
         "consumed": False,
@@ -193,6 +201,7 @@ def _patch_checkout_complete(
     provider: _RecordingProvider | None = None,
     load: Dict[str, Any] | None = None,
     consume: Dict[str, Any] | None = None,
+    settle: Dict[str, Any] | None = None,
     enqueued: list[Any] | None = None,
     enqueue_error: bool = False,
 ) -> tuple[_RecordingProvider, list[Any], list[Dict[str, Any]]]:
@@ -205,7 +214,7 @@ def _patch_checkout_complete(
     monkeypatch.setattr(
         billing_handler,
         "_invoke_checkout_binding_load",
-        lambda **kw: load if load is not None else _loaded_binding(),
+        lambda **kw: load if load is not None else _loaded_bindings(),
     )
     monkeypatch.setattr(
         billing_handler,
@@ -213,6 +222,11 @@ def _patch_checkout_complete(
         lambda **kw: consume_calls.append(kw) or (
             consume if consume is not None else {"consumed": True}
         ),
+    )
+    monkeypatch.setattr(
+        billing_handler,
+        "_invoke_checkout_purchase_settle",
+        lambda **kw: settle if settle is not None else {"settled": True},
     )
 
     def _enqueue(events_arg: list[Any], *, queue_url: str) -> None:
@@ -370,6 +384,87 @@ def test_checkout_session_persists_jwk(monkeypatch: pytest.MonkeyPatch) -> None:
     assert call["purchase_id"] == _PURCHASE_ID
     assert call["checkout_jwk"] == MOCK_CHECKOUT_JWK
     assert call["catalog_lambda_arn"] == "arn:aws:lambda:eu-west-1:1:function:catalog"
+
+
+def test_checkout_session_persists_and_logs_checkout_jti(
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Slice 0: the acquirer-minted ``jti`` must reach both the row and the log.
+
+    It is the only reconciliation key guaranteed to exist on the acquirer's side,
+    so an operator searching their portal needs it in CloudWatch too.
+    """
+    caplog.set_level(logging.INFO)
+    persist_calls: list[Dict[str, Any]] = []
+    _patch_mock_checkout(monkeypatch, persist_calls=persist_calls)
+    monkeypatch.setattr(
+        billing_handler,
+        "_invoke_billing_checkout",
+        lambda **_kw: _catalog_ok(),
+    )
+
+    resp = billing_handler.lambda_handler(_checkout_event(), None)
+
+    assert resp["statusCode"] == 200
+    assert len(persist_calls) == 1
+    assert persist_calls[0]["checkout_jti"] == MOCK_CHECKOUT_JTI
+
+    created = [
+        record.getMessage()
+        for record in caplog.records
+        if "checkout_session_created" in record.getMessage()
+    ]
+    assert len(created) == 1
+    line = created[0]
+    assert f"checkout_jti={MOCK_CHECKOUT_JTI}" in line
+    assert f"purchase_id={_PURCHASE_ID}" in line
+    # The capture-context prefix is what ties the log line to the session itself.
+    assert "checkout_id_prefix=MOCK-CHECKOUT" in line
+
+
+def test_checkout_session_without_jti_still_persists_and_logs(
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """A capture context with no ``jti`` must not break checkout."""
+    caplog.set_level(logging.INFO)
+    persist_calls: list[Dict[str, Any]] = []
+    session = CheckoutSessionResult(
+        checkout_id="MOCK-CHECKOUT",
+        sdk_url="https://mock-checkout.invalid/v1/sdk.js",
+        integrity="sha384-mock",
+        checkout_jwk=dict(MOCK_CHECKOUT_JWK),
+        checkout_jti=None,
+    )
+    monkeypatch.setattr(billing_handler, "_load_config", lambda: _edge_config())
+    monkeypatch.setattr(
+        billing_handler,
+        "_get_payment_provider",
+        lambda _cfg: _RecordingProvider(session=session),
+    )
+    monkeypatch.setattr(
+        billing_handler,
+        "_invoke_billing_checkout",
+        lambda **_kw: _catalog_ok(),
+    )
+    monkeypatch.setattr(
+        billing_handler,
+        "_invoke_checkout_binding_persist",
+        lambda **kw: persist_calls.append(kw) or {"stored": True},
+    )
+
+    resp = billing_handler.lambda_handler(_checkout_event(), None)
+
+    assert resp["statusCode"] == 200
+    assert persist_calls[0]["checkout_jti"] is None
+    created = [
+        record.getMessage()
+        for record in caplog.records
+        if "checkout_session_created" in record.getMessage()
+    ]
+    assert len(created) == 1
+    assert "checkout_jti=None" in created[0]
 
 
 def test_checkout_session_fails_when_jwk_missing(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -538,12 +633,13 @@ def test_checkout_complete_not_found_purchase(monkeypatch: pytest.MonkeyPatch) -
     assert consume_calls == []
 
 
-def test_checkout_complete_already_consumed_returns_409(
+def test_checkout_complete_already_settled_returns_409(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    """``purchases.checkout_consumed_at`` stays the single "settled once" source of truth."""
     provider, events, consume_calls = _patch_checkout_complete(
         monkeypatch,
-        load=_loaded_binding(consumed=True),
+        load=_loaded_bindings(consumed=True),
     )
 
     resp = billing_handler.lambda_handler(_checkout_complete_event(), None)
@@ -594,6 +690,7 @@ def test_checkout_complete_paid_enqueues_purchase_paid(
     assert len(consume_calls) == 1
     assert consume_calls[0]["user_sub"] == _USER_SUB
     assert consume_calls[0]["purchase_id"] == _PURCHASE_ID
+    assert consume_calls[0]["binding_id"] == _BINDING_ID
     assert consume_calls[0]["catalog_lambda_arn"] == "arn:aws:lambda:eu-west-1:1:function:catalog"
 
     assert len(events) == 1
@@ -609,6 +706,253 @@ def test_checkout_complete_paid_enqueues_purchase_paid(
     assert event.amount_minor == 50_000
     assert event.currency == "JOD"
     assert event.provider_tran_ref == "TRAN-1"
+
+
+# ---------------------------------------------------------------------------
+# Slice 2 — one binding per capture context, resolved server-side
+# ---------------------------------------------------------------------------
+
+
+class _JwkSelectiveProvider(_RecordingProvider):
+    """Mock adapter whose token only verifies against the JWK that signed it.
+
+    The real crypto is covered by ``test_bank_al_etihad_jwt_verification``; what these
+    tests pin is the *selection*: which binding the edge tries, and which one it consumes.
+    """
+
+    def __init__(self, *, signing_jwk: Dict[str, Any], **kwargs: Any) -> None:
+        super().__init__(**kwargs)
+        self.signing_jwk = signing_jwk
+
+    def complete_checkout(
+        self,
+        *,
+        result_jwt: str,
+        checkout_jwk: dict,
+        expected_amount_minor: int,
+        expected_currency: str,
+    ) -> CheckoutCompletion:
+        self.complete_calls.append(
+            {
+                "result_jwt": result_jwt,
+                "checkout_jwk": checkout_jwk,
+                "expected_amount_minor": expected_amount_minor,
+                "expected_currency": expected_currency,
+            }
+        )
+        if checkout_jwk != self.signing_jwk:
+            raise InvalidResultTokenError("result token signature is invalid")
+        return self.completion
+
+
+def test_two_checkout_sessions_persist_two_bindings(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The bug: a second tab used to overwrite the first tab's only JWK."""
+    persist_calls: list[Dict[str, Any]] = []
+    binding_ids = iter([_BINDING_ID, _OLDER_BINDING_ID])
+
+    _patch_mock_checkout(monkeypatch, persist_calls=persist_calls)
+    monkeypatch.setattr(
+        billing_handler,
+        "_invoke_billing_checkout",
+        lambda **_kw: _catalog_ok(),
+    )
+    monkeypatch.setattr(
+        billing_handler,
+        "_invoke_checkout_binding_persist",
+        lambda **kw: persist_calls.append(kw)
+        or {"stored": True, "bindingId": next(binding_ids)},
+    )
+
+    first = billing_handler.lambda_handler(_checkout_event(), None)
+    second = billing_handler.lambda_handler(_checkout_event(), None)
+
+    assert first["statusCode"] == 200
+    assert second["statusCode"] == 200
+    assert len(persist_calls) == 2
+    # Same pending purchase, two capture contexts, two bindings: nothing is overwritten.
+    assert {call["purchase_id"] for call in persist_calls} == {_PURCHASE_ID}
+
+
+def test_checkout_session_logs_the_binding_id(
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """The binding id is an opaque row id (not key material), so it is safe to log."""
+    caplog.set_level(logging.INFO)
+    _patch_mock_checkout(monkeypatch)
+    monkeypatch.setattr(
+        billing_handler,
+        "_invoke_billing_checkout",
+        lambda **_kw: _catalog_ok(),
+    )
+    monkeypatch.setattr(
+        billing_handler,
+        "_invoke_checkout_binding_persist",
+        lambda **_kw: {"stored": True, "bindingId": _BINDING_ID},
+    )
+
+    resp = billing_handler.lambda_handler(_checkout_event(), None)
+
+    assert resp["statusCode"] == 200
+    created = [
+        record.getMessage()
+        for record in caplog.records
+        if "checkout_session_created" in record.getMessage()
+    ]
+    assert len(created) == 1
+    assert f"binding_id={_BINDING_ID}" in created[0]
+
+
+def test_checkout_session_persist_without_binding_id_still_succeeds(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """An older catalog that returns only ``{"stored": true}`` must not break checkout."""
+    _patch_mock_checkout(monkeypatch)
+    monkeypatch.setattr(
+        billing_handler,
+        "_invoke_billing_checkout",
+        lambda **_kw: _catalog_ok(),
+    )
+
+    resp = billing_handler.lambda_handler(_checkout_event(), None)
+
+    assert resp["statusCode"] == 200
+    assert _parse_body(resp)["purchaseId"] == _PURCHASE_ID
+
+
+def test_checkout_complete_verifies_against_the_matching_binding(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Two open forms: the token is checked against each binding, newest first."""
+    older_jwk = {**MOCK_CHECKOUT_JWK, "kid": "flx-checkout-older"}
+    provider = _JwkSelectiveProvider(signing_jwk=older_jwk)
+    _provider, events, consume_calls = _patch_checkout_complete(
+        monkeypatch,
+        provider=provider,
+        load=_loaded_bindings(
+            bindings=[
+                _binding(_BINDING_ID, MOCK_CHECKOUT_JWK),
+                _binding(_OLDER_BINDING_ID, older_jwk),
+            ]
+        ),
+    )
+
+    resp = billing_handler.lambda_handler(_checkout_complete_event(), None)
+
+    assert resp["statusCode"] == 200
+    assert _parse_body(resp) == {"status": "paid"}
+    # Newest binding first, then the one that actually signed the token.
+    assert [call["checkout_jwk"] for call in provider.complete_calls] == [
+        MOCK_CHECKOUT_JWK,
+        older_jwk,
+    ]
+    # Only the matched binding is consumed.
+    assert len(consume_calls) == 1
+    assert consume_calls[0]["binding_id"] == _OLDER_BINDING_ID
+    assert len(events) == 1
+
+
+def test_checkout_complete_stops_verifying_after_the_first_match(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Bounded work: the newest binding matching means the older ones are never tried."""
+    older_jwk = {**MOCK_CHECKOUT_JWK, "kid": "flx-checkout-older"}
+    provider = _JwkSelectiveProvider(signing_jwk=MOCK_CHECKOUT_JWK)
+    _provider, _events, consume_calls = _patch_checkout_complete(
+        monkeypatch,
+        provider=provider,
+        load=_loaded_bindings(
+            bindings=[
+                _binding(_BINDING_ID, MOCK_CHECKOUT_JWK),
+                _binding(_OLDER_BINDING_ID, older_jwk),
+            ]
+        ),
+    )
+
+    resp = billing_handler.lambda_handler(_checkout_complete_event(), None)
+
+    assert resp["statusCode"] == 200
+    assert len(provider.complete_calls) == 1
+    assert consume_calls[0]["binding_id"] == _BINDING_ID
+
+
+def test_checkout_complete_no_binding_matches_is_a_plain_bad_token(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """No oracle: a token that verifies against nothing looks like any other bad token."""
+    other_jwk = {**MOCK_CHECKOUT_JWK, "kid": "flx-checkout-other"}
+    provider = _JwkSelectiveProvider(signing_jwk=other_jwk)
+    _provider, events, consume_calls = _patch_checkout_complete(
+        monkeypatch,
+        provider=provider,
+        load=_loaded_bindings(
+            bindings=[
+                _binding(_BINDING_ID, MOCK_CHECKOUT_JWK),
+                _binding(_OLDER_BINDING_ID, {**MOCK_CHECKOUT_JWK, "kid": "flx-2"}),
+            ]
+        ),
+    )
+
+    resp = billing_handler.lambda_handler(_checkout_complete_event(), None)
+
+    assert resp["statusCode"] == 400
+    assert _parse_body(resp)["code"] == "invalid_result_token"
+    # Byte-identical to the single-binding bad-token response.
+    assert resp["body"] == json.dumps(
+        {
+            "code": "invalid_result_token",
+            "message": "The payment result could not be verified",
+        }
+    )
+    assert len(provider.complete_calls) == 2
+    assert events == []
+    assert consume_calls == []
+
+
+def test_checkout_complete_without_any_binding_is_a_plain_bad_token(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A purchase that never persisted a binding cannot verify anything: same 400."""
+    provider, events, consume_calls = _patch_checkout_complete(
+        monkeypatch,
+        load=_loaded_bindings(bindings=[]),
+    )
+
+    resp = billing_handler.lambda_handler(_checkout_complete_event(), None)
+
+    assert resp["statusCode"] == 400
+    assert _parse_body(resp)["code"] == "invalid_result_token"
+    assert provider.complete_calls == []
+    assert events == []
+    assert consume_calls == []
+
+
+def test_checkout_complete_second_settle_returns_409(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """``purchases.checkout_consumed_at`` is the single "settled once" guard."""
+    calls = {"load": 0}
+
+    def _load(**_kw: Any) -> Dict[str, Any]:
+        calls["load"] += 1
+        # First callback: binding present, purchase unsettled. Second: already settled.
+        if calls["load"] == 1:
+            return _loaded_bindings()
+        return _loaded_bindings(consumed=True, bindings=[])
+
+    provider, events, _consume_calls = _patch_checkout_complete(monkeypatch)
+    monkeypatch.setattr(billing_handler, "_invoke_checkout_binding_load", _load)
+
+    first = billing_handler.lambda_handler(_checkout_complete_event(), None)
+    second = billing_handler.lambda_handler(_checkout_complete_event(), None)
+
+    assert first["statusCode"] == 200
+    assert second["statusCode"] == 409
+    assert _parse_body(second)["code"] == "already_completed"
+    assert len(events) == 1
+    assert len(provider.complete_calls) == 1
 
 
 def test_checkout_complete_declined_enqueues_purchase_failed(
@@ -660,6 +1004,23 @@ def test_checkout_complete_lost_race_does_not_enqueue(
     _provider, events, consume_calls = _patch_checkout_complete(
         monkeypatch,
         consume={"consumed": False},
+    )
+
+    resp = billing_handler.lambda_handler(_checkout_complete_event(), None)
+
+    assert resp["statusCode"] == 409
+    assert _parse_body(resp)["code"] == "already_completed"
+    assert len(consume_calls) == 1
+    assert events == []
+
+
+def test_checkout_complete_lost_settle_race_does_not_enqueue(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A concurrent callback that already settled the purchase wins: 409, no second event."""
+    _provider, events, consume_calls = _patch_checkout_complete(
+        monkeypatch,
+        settle={"settled": False},
     )
 
     resp = billing_handler.lambda_handler(_checkout_complete_event(), None)

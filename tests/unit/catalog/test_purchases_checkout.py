@@ -57,6 +57,21 @@ def _service() -> tuple[PurchaseCheckoutService, PurchaseRdsRepository, FakeConn
     return PurchaseCheckoutService(repo), repo, conn
 
 
+def _sql_compact(sql: str) -> str:
+    return " ".join(sql.lower().split())
+
+
+def _delete_against_purchases(conn: FakeConn) -> str:
+    """Return the single ``DELETE FROM purchases`` statement the repo issued."""
+    deletes = [
+        _sql_compact(sql)
+        for sql, _ in conn.cursor_obj.executions
+        if _sql_compact(sql).startswith("delete from purchases")
+    ]
+    assert len(deletes) == 1, f"expected exactly one DELETE, got {deletes!r}"
+    return deletes[0]
+
+
 class TestPurchaseCheckoutPrecheck:
     def test_already_owned_course_via_bundle(self) -> None:
         svc, _repo, conn = _service()
@@ -154,6 +169,77 @@ class TestPurchaseCheckoutPrecheck:
         )
         sql, _ = conn.cursor_obj.executions[0]
         assert "DELETE" in sql.upper()
+
+
+class TestPendingCheckoutDeletesNeverTouchAcquirerBoundRows:
+    """A row with a JWK was handed to the acquirer: the student may have paid.
+
+    Deleting it destroys the only record of that charge, so **every** delete path
+    must be guarded (plans/billing-charged-no-access-hardening.md, slice 1).
+    """
+
+    def test_ttl_delete_skips_rows_with_checkout_jwk(self) -> None:
+        _svc, repo, conn = _service()
+
+        repo.delete_stale_pending_checkout(
+            "student-sub",
+            product_type="course",
+            course_id=COURSE_ID,
+            ttl_minutes=INCOMPLETE_CHECKOUT_TTL_MINUTES,
+        )
+
+        compact = _delete_against_purchases(conn)
+        assert "updated_at <=" in compact
+        assert "checkout_jwk is null" in compact
+
+    def test_ttl_delete_skips_consumed_rows(self) -> None:
+        _svc, repo, conn = _service()
+
+        repo.delete_stale_pending_checkout(
+            "student-sub",
+            product_type="bundle",
+            course_id=None,
+            ttl_minutes=INCOMPLETE_CHECKOUT_TTL_MINUTES,
+        )
+
+        compact = _delete_against_purchases(conn)
+        assert "checkout_consumed_at is null" in compact
+
+    def test_reservation_ttl_delete_skips_rows_with_checkout_jwk(self) -> None:
+        """``reserve_pending_checkout`` supersedes stale rows; it must spare bound ones.
+
+        The guard is additive: a stale row with no JWK still matches the same
+        ``status='pending'`` + TTL predicate, so a shopper can still start over.
+        """
+        _svc, repo, conn = _service()
+        conn.cursor_obj.fetchone_results = [None, None, None, (PURCHASE_ID,)]
+
+        outcome = repo.reserve_pending_checkout(
+            "student-sub",
+            product_type="course",
+            course_id=COURSE_ID,
+            amount_minor=50_000,
+            currency="JOD",
+            ttl_minutes=INCOMPLETE_CHECKOUT_TTL_MINUTES,
+        )
+
+        assert outcome == ("reserved", PURCHASE_ID)
+        compact = _delete_against_purchases(conn)
+        assert "updated_at <=" in compact
+        assert "checkout_jwk is null" in compact
+        assert "checkout_consumed_at is null" in compact
+
+    def test_rollback_delete_skips_rows_with_checkout_jwk(self) -> None:
+        svc, _repo, conn = _service()
+
+        svc.rollback_purchase_checkout_precheck(
+            "student-sub", product_type="course", course_id=COURSE_ID
+        )
+
+        compact = _delete_against_purchases(conn)
+        assert "updated_at" not in compact
+        assert "checkout_jwk is null" in compact
+        assert "checkout_consumed_at is null" in compact
 
 
 class TestPurchaseInternalCheckout:

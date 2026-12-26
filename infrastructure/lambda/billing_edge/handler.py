@@ -18,6 +18,7 @@ from catalog_invoke import (
     invoke_checkout_binding_consume,
     invoke_checkout_binding_load,
     invoke_checkout_binding_persist,
+    invoke_checkout_purchase_settle,
 )
 from cors import pick_origin
 from domain.checkout_billing import parse_checkout_billing
@@ -45,6 +46,7 @@ _invoke_billing_checkout_status = invoke_billing_checkout_status
 _invoke_checkout_binding_persist = invoke_checkout_binding_persist
 _invoke_checkout_binding_load = invoke_checkout_binding_load
 _invoke_checkout_binding_consume = invoke_checkout_binding_consume
+_invoke_checkout_purchase_settle = invoke_checkout_purchase_settle
 _enqueue_domain_events = enqueue_domain_events
 
 _PROVIDER_NAME = "bank_al_etihad"
@@ -464,10 +466,11 @@ def _handle_checkout(
         return _error_response(503, "billing_unconfigured", "Billing is not configured", cors_origin=cors)
 
     try:
-        _invoke_checkout_binding_persist(
+        persisted = _invoke_checkout_binding_persist(
             user_sub=user_sub,
             purchase_id=purchase_id,
             checkout_jwk=session.checkout_jwk,
+            checkout_jti=session.checkout_jti,
             catalog_lambda_arn=catalog_arn,
         )
     except CatalogInvokeError:
@@ -487,15 +490,22 @@ def _handle_checkout(
         )
         return _error_response(503, "billing_unconfigured", "Billing is not configured", cors_origin=cors)
 
+    # Each ``checkout-session`` appends a binding, so two open tabs keep two
+    # verifiable forms. The id is an opaque row id (not key material) and is the
+    # only way an operator can tie a stored binding to this log line.
+    binding_id = str(persisted.get("bindingId") or "").strip()
+
     logger.info(
         "checkout_session_created requestId=%s purchase_id=%s checkout_id_prefix=%s "
-        "product_type=%s amount_minor=%s currency=%s",
+        "product_type=%s amount_minor=%s currency=%s checkout_jti=%s binding_id=%s",
         _request_id(event),
         purchase_id,
         _checkout_id_prefix(session.checkout_id),
         product_type,
         checkout_product.amount_minor,
         checkout_product.currency,
+        session.checkout_jti,
+        binding_id or None,
     )
 
     return _json_response(
@@ -625,6 +635,95 @@ def _completion_event(
     )
 
 
+def _binding_candidates(raw: Any) -> list[tuple[str, dict]]:
+    """Normalize the catalog ``bindings`` payload into ``(binding_id, jwk)`` pairs.
+
+    Anything malformed is dropped rather than handed to the provider: a candidate
+    without an id could not be consumed, and a candidate without a key can verify
+    nothing.
+    """
+    if not isinstance(raw, list):
+        return []
+    candidates: list[tuple[str, dict]] = []
+    for item in raw:
+        if not isinstance(item, dict):
+            continue
+        binding_id = str(item.get("bindingId") or "").strip()
+        jwk = item.get("checkoutJwk")
+        if binding_id and isinstance(jwk, dict) and jwk:
+            candidates.append((binding_id, jwk))
+    return candidates
+
+
+def _verify_against_bindings(
+    provider: PaymentProviderPort,
+    *,
+    candidates: list[tuple[str, dict]],
+    result_jwt: str,
+    expected_amount_minor: int,
+    expected_currency: str,
+    purchase_id: str,
+    request_id: str,
+    cors_origin: str | None,
+) -> tuple[str, CheckoutCompletion] | dict[str, Any]:
+    """Try each binding newest-first; return the first match or an error response.
+
+    The SPA cannot name a binding, so selection is server-side. Two rules keep that
+    safe and bounded:
+
+    * **No oracle.** A token that verifies against no candidate produces exactly the
+      same ``400 invalid_result_token`` as a single-binding mismatch — never a
+      different code, message, or attempt count.
+    * **Bounded work.** Only the candidates catalog returned are tried (it caps
+      stored bindings at three), and the loop stops at the first success, so a
+      request can never cost more than three signature verifications.
+
+    Returns ``(binding_id, completion)`` on success, or a ready-made error response
+    when the provider itself is unusable (``503`` / ``501``).
+    """
+    last_reason = ""
+    for binding_id, checkout_jwk in candidates:
+        try:
+            completion = provider.complete_checkout(
+                result_jwt=result_jwt,
+                checkout_jwk=checkout_jwk,
+                expected_amount_minor=expected_amount_minor,
+                expected_currency=expected_currency,
+            )
+        except InvalidResultTokenError as exc:
+            last_reason = str(exc) or type(exc).__name__
+            continue
+        except BillingUnconfiguredError:
+            return _error_response(
+                503, "billing_unconfigured", "Billing is not configured", cors_origin=cors_origin
+            )
+        except NotImplementedError:
+            return _error_response(
+                501, "not_implemented", "Checkout is not implemented yet", cors_origin=cors_origin
+            )
+        return binding_id, completion
+
+    # One message for every rejection: signature, expiry, issuer, amount, and currency
+    # all look identical to the caller so the token leaks nothing. The server log keeps
+    # the reason plus the token's non-secret claims so a real decline can be diagnosed
+    # without echoing the token.
+    logger.warning(
+        "checkout_complete_invalid_token requestId=%s purchase_id=%s reason=%s "
+        "bindings_tried=%s claims=%s",
+        request_id,
+        purchase_id,
+        last_reason or "no_binding",
+        len(candidates),
+        describe_unverified_token(result_jwt),
+    )
+    return _error_response(
+        400,
+        "invalid_result_token",
+        "The payment result could not be verified",
+        cors_origin=cors_origin,
+    )
+
+
 def _handle_checkout_complete(
     event: Dict[str, Any],
     provider: PaymentProviderPort,
@@ -632,10 +731,18 @@ def _handle_checkout_complete(
 ) -> Dict[str, Any]:
     """Verify the shopper-returned result JWT and enqueue the purchase outcome.
 
-    Order is load → verify → consume → enqueue. Verification happens before the
-    binding is consumed so a forged or stale token cannot burn a legitimate
-    checkout, and consume happens before enqueue so a replayed callback can
-    never produce a second fulfillment event.
+    Order is load → verify → consume → settle → enqueue. Verification happens before
+    anything is consumed so a forged or stale token cannot burn a legitimate checkout,
+    consume marks exactly the binding that verified, and settle flips the purchase-level
+    guard before enqueue so a replayed callback can never produce a second fulfillment
+    event.
+
+    The SPA sends only ``purchaseId`` + ``resultJwt``, so the binding is resolved
+    **server-side**: every unconsumed binding for this purchase is tried newest-first and
+    the first one that verifies wins. That is what makes two open tabs work — each form
+    has its own key, and paying on either settles the purchase. The number of attempts is
+    bounded (catalog caps stored bindings at three), so this cannot be used to amplify
+    signature work per request.
     """
     cors = _cors_origin_for_manage(event, cfg)
     user_sub = _claims_sub(event)
@@ -685,51 +792,34 @@ def _handle_checkout_complete(
             cors_origin=cors,
         )
 
-    checkout_jwk = loaded.get("checkoutJwk")
     amount_minor = loaded.get("amountMinor")
     currency = loaded.get("currency")
-    if not isinstance(checkout_jwk, dict) or not checkout_jwk:
-        # No key means the binding was never persisted: nothing can be verified.
-        return _error_response(503, "billing_unconfigured", "Billing is not configured", cors_origin=cors)
     if isinstance(amount_minor, bool) or not isinstance(amount_minor, int):
         return _error_response(503, "billing_unconfigured", "Billing is not configured", cors_origin=cors)
     if not isinstance(currency, str) or not currency.strip():
         return _error_response(503, "billing_unconfigured", "Billing is not configured", cors_origin=cors)
 
-    try:
-        completion = provider.complete_checkout(
-            result_jwt=result_jwt,
-            checkout_jwk=checkout_jwk,
-            expected_amount_minor=amount_minor,
-            expected_currency=currency,
-        )
-    except InvalidResultTokenError as exc:
-        # One message for every rejection: signature, expiry, issuer, amount, and
-        # currency all look identical to the caller so the token leaks nothing.
-        # The server log keeps the specific reason plus the token's non-secret
-        # claims so a real decline can be diagnosed without echoing the token.
-        logger.warning(
-            "checkout_complete_invalid_token requestId=%s purchase_id=%s reason=%s claims=%s",
-            _request_id(event),
-            purchase_id,
-            str(exc) or type(exc).__name__,
-            describe_unverified_token(result_jwt),
-        )
-        return _error_response(
-            400,
-            "invalid_result_token",
-            "The payment result could not be verified",
-            cors_origin=cors,
-        )
-    except BillingUnconfiguredError:
-        return _error_response(503, "billing_unconfigured", "Billing is not configured", cors_origin=cors)
-    except NotImplementedError:
-        return _error_response(501, "not_implemented", "Checkout is not implemented yet", cors_origin=cors)
+    candidates = _binding_candidates(loaded.get("bindings"))
+    verified = _verify_against_bindings(
+        provider,
+        candidates=candidates,
+        result_jwt=result_jwt,
+        expected_amount_minor=amount_minor,
+        expected_currency=currency,
+        purchase_id=purchase_id,
+        request_id=_request_id(event),
+        cors_origin=cors,
+    )
+    if isinstance(verified, dict):
+        # 503 / 501 / 400: an error response, already shaped for the caller.
+        return verified
+    binding_id, completion = verified
 
     try:
         claimed = _invoke_checkout_binding_consume(
             user_sub=user_sub,
             purchase_id=purchase_id,
+            binding_id=binding_id,
             catalog_lambda_arn=catalog_arn,
         )
     except CatalogInvokeError:
@@ -737,9 +827,35 @@ def _handle_checkout_complete(
 
     if claimed.get("consumed") is not True:
         logger.info(
-            "checkout_complete_lost_race requestId=%s purchase_id=%s",
+            "checkout_complete_lost_race requestId=%s purchase_id=%s binding_id=%s",
             _request_id(event),
             purchase_id,
+            binding_id,
+        )
+        return _error_response(
+            409,
+            "already_completed",
+            "This checkout was already completed",
+            cors_origin=cors,
+        )
+
+    try:
+        settled = _invoke_checkout_purchase_settle(
+            user_sub=user_sub,
+            purchase_id=purchase_id,
+            catalog_lambda_arn=catalog_arn,
+        )
+    except CatalogInvokeError:
+        return _error_response(503, "billing_unconfigured", "Billing is not configured", cors_origin=cors)
+
+    if settled.get("settled") is not True:
+        # Another callback for this purchase already settled it (possibly on the other
+        # tab's binding). One purchase, one fulfillment event.
+        logger.info(
+            "checkout_complete_already_settled requestId=%s purchase_id=%s binding_id=%s",
+            _request_id(event),
+            purchase_id,
+            binding_id,
         )
         return _error_response(
             409,
@@ -779,13 +895,14 @@ def _handle_checkout_complete(
 
     logger.info(
         "checkout_complete_verified requestId=%s purchase_id=%s status=%s "
-        "provider_event_id=%s amount_minor=%s currency=%s",
+        "provider_event_id=%s amount_minor=%s currency=%s binding_id=%s",
         _request_id(event),
         purchase_id,
         status,
         domain_event.provider_event_id,
         completion.amount_minor,
         completion.currency,
+        binding_id,
     )
     return _json_response(200, {"status": status}, cors_origin=cors)
 

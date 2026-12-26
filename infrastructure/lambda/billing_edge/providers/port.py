@@ -41,12 +41,19 @@ class CheckoutSessionResult:
     checkout (from its capture context). The caller persists it with the pending
     purchase so a result token can only be verified against the checkout that
     produced it.
+
+    ``checkout_jti`` is the acquirer-minted id from that same capture context. It is
+    not a merchant reference: we cannot prove any field we send reaches the
+    authorization, so this is the one value guaranteed to exist on the acquirer's
+    side. Persisting and logging it gives an operator a precise search key when a
+    charge and a purchase row have to be reconciled by hand.
     """
 
     checkout_id: str
     sdk_url: str
     integrity: str | None = None
     checkout_jwk: dict | None = None
+    checkout_jti: str | None = None
 
 
 @dataclass(frozen=True)

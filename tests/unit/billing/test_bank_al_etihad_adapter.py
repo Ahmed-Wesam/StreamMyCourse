@@ -42,6 +42,10 @@ _CHECKOUT_JWK: Dict[str, Any] = {
     "e": "AQAB",
     "kid": "flx-checkout-1",
 }
+# The acquirer mints this on its side, so it is the one reconciliation key we can
+# persist without claiming anything about what reaches the authorization.
+_CHECKOUT_JTI = "5b1e0f8a-3c1d-4f77-9a10-0d2e6b7c8a91"
+_JTI_ABSENT = object()
 _BILLING = CheckoutBillingContact(
     given_name="Ada",
     surname="Student",
@@ -57,11 +61,17 @@ def _b64url(raw: bytes) -> str:
     return base64.urlsafe_b64encode(raw).rstrip(b"=").decode("ascii")
 
 
-def _capture_context_token(*, jwk: Dict[str, Any] | None = _CHECKOUT_JWK) -> str:
+def _capture_context_token(
+    *,
+    jwk: Dict[str, Any] | None = _CHECKOUT_JWK,
+    jti: Any = _CHECKOUT_JTI,
+) -> str:
     """Unsigned JWT-shaped capture context (it is configuration, not a claim set)."""
     payload: Dict[str, Any] = {"iss": "CyberSource", "ctx": "capture"}
     if jwk is not None:
         payload["flx"] = {"jwk": jwk}
+    if jti is not _JTI_ABSENT:
+        payload["jti"] = jti
     header = _b64url(json.dumps({"alg": "RS256", "typ": "JWT"}).encode("utf-8"))
     body = _b64url(json.dumps(payload).encode("utf-8"))
     return f"{header}.{body}."
@@ -222,6 +232,33 @@ def test_extracts_jwk_from_capture_context(monkeypatch: pytest.MonkeyPatch) -> N
     assert session.sdk_url == "https://bankaletihad.example.com/uc/sdk.js"
     assert session.integrity == "sha384-capture-context"
     assert session.checkout_id == _envelope()["token"]
+
+
+def test_surfaces_checkout_jti_from_capture_context(monkeypatch: pytest.MonkeyPatch) -> None:
+    """``jti`` is minted by the acquirer, so an operator can search their portal by it.
+
+    Unlike a merchant reference we might send, this value is guaranteed to exist on
+    the acquirer's side; it is the reconciliation key the runbook relies on.
+    """
+    _install_urlopen(monkeypatch, _envelope())
+
+    session = _create(_adapter())
+
+    assert session.checkout_jti == _CHECKOUT_JTI
+
+
+@pytest.mark.parametrize("jti", [_JTI_ABSENT, None, 42, {"nested": True}, ["list"]])
+def test_checkout_jti_is_none_when_absent_or_not_a_string(
+    monkeypatch: pytest.MonkeyPatch,
+    jti: Any,
+) -> None:
+    """A capture context without a usable ``jti`` is still a usable checkout."""
+    _install_urlopen(monkeypatch, _envelope(token=_capture_context_token(jti=jti)))
+
+    session = _create(_adapter())
+
+    assert session.checkout_jti is None
+    assert session.checkout_jwk == _CHECKOUT_JWK
 
 
 def test_rejects_capture_context_without_jwk(monkeypatch: pytest.MonkeyPatch) -> None:

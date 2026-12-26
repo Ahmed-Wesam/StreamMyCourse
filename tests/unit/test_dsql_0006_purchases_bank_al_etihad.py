@@ -99,14 +99,14 @@ def test_0006_splits_into_four_statements_for_one_ddl_per_transaction() -> None:
     assert all(";" not in s.rstrip(";") for s in statements)
 
 
-def test_applier_discovers_0006_last() -> None:
+def test_applier_discovers_0006_after_0005() -> None:
     applier = _load_applier()
     paths = applier.ordered_migration_sql_files(_DSQL_DIR)
     versions = [applier.migration_version_from_path(p) for p in paths]
     assert "0006" in versions
     assert versions == sorted(versions)
     assert versions.index("0005") < versions.index("0006")
-    assert paths[-1].name == "0006_purchases_bank_al_etihad.sql"
+    assert paths[versions.index("0006")].name == "0006_purchases_bank_al_etihad.sql"
 
 
 def test_0001_purchases_provider_default_stays_historical() -> None:

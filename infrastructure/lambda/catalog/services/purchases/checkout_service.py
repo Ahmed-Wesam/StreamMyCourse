@@ -93,10 +93,10 @@ class PurchaseCheckoutService:
             course_id=course_id if normalized_type == "course" else None,
         )
 
-    # --- Bank al Etihad checkout binding (Slice C) -------------------------
+    # --- Bank al Etihad checkout bindings (Slice 2) ------------------------
     #
     # The billing edge cannot reach the database, so it drives the per-checkout
-    # JWK through these three calls. All of them are keyed on ``user_sub``: the
+    # JWKs through these four calls. All of them are keyed on ``user_sub``: the
     # repo filters on it, so an unknown purchase and a purchase owned by a
     # different student are indistinguishable (no IDOR, no existence leak).
 
@@ -106,35 +106,52 @@ class PurchaseCheckoutService:
         *,
         purchase_id: str,
         checkout_jwk: dict[str, Any],
+        checkout_jti: str | None = None,
     ) -> Dict[str, Any]:
-        """Store the one-time capture-context JWK on the caller's pending purchase."""
+        """Append one binding row for the caller's pending purchase.
+
+        ``checkout_jti`` is the acquirer-minted capture-context id; it is stored on the
+        purchase so a stranded charge can be reconciled by hand. It is optional — a
+        capture context without one still yields a usable checkout.
+        """
         if not isinstance(checkout_jwk, dict) or not checkout_jwk:
             raise ValueError("checkoutJwk is required for billing.checkout_binding")
-        stored = self._repo.set_checkout_jwk_for_user(
+        binding_id = self._repo.persist_checkout_binding_for_user(
             user_sub,
             purchase_id,
             checkout_jwk,
+            checkout_jti=checkout_jti if isinstance(checkout_jti, str) else None,
         )
-        if not stored:
+        if not binding_id:
             raise ValueError("purchase not found for this user")
-        return {"stored": True}
+        return {"stored": True, "bindingId": binding_id}
 
-    def load_checkout_binding(
+    def load_checkout_bindings(
         self,
         user_sub: str,
         *,
         purchase_id: str,
     ) -> Dict[str, Any]:
-        """Return the JWK plus checkout state, or ``not_found`` for a foreign purchase."""
-        binding = self._repo.get_checkout_binding_for_user(user_sub, purchase_id)
-        if binding is None:
+        """Return the unconsumed bindings (newest first) plus checkout state.
+
+        ``not_found`` covers a foreign purchase: the caller must not be able to tell it
+        apart from a purchase that does not exist.
+        """
+        loaded = self._repo.get_checkout_bindings_for_user(user_sub, purchase_id)
+        if loaded is None:
             return {"blockReason": "not_found"}
         return {
-            "checkoutJwk": binding["checkout_jwk"],
-            "amountMinor": binding["amount_minor"],
-            "currency": binding["currency"],
-            "consumed": binding["consumed"],
-            "status": binding["status"],
+            "bindings": [
+                {
+                    "bindingId": binding["binding_id"],
+                    "checkoutJwk": binding["checkout_jwk"],
+                }
+                for binding in loaded["bindings"]
+            ],
+            "amountMinor": loaded["amount_minor"],
+            "currency": loaded["currency"],
+            "consumed": loaded["consumed"],
+            "status": loaded["status"],
         }
 
     def consume_checkout_binding(
@@ -142,7 +159,20 @@ class PurchaseCheckoutService:
         user_sub: str,
         *,
         purchase_id: str,
+        binding_id: str,
     ) -> Dict[str, Any]:
-        """Claim the binding exactly once; a replay gets ``{"consumed": False}``."""
-        consumed = self._repo.consume_checkout_binding_for_user(user_sub, purchase_id)
+        """Claim exactly one binding; a replay gets ``{"consumed": False}``."""
+        consumed = self._repo.consume_checkout_binding_for_user(
+            user_sub, purchase_id, binding_id
+        )
         return {"consumed": consumed}
+
+    def settle_checkout_purchase(
+        self,
+        user_sub: str,
+        *,
+        purchase_id: str,
+    ) -> Dict[str, Any]:
+        """Settle the purchase once; a second callback gets ``{"settled": False}``."""
+        settled = self._repo.settle_checkout_purchase_for_user(user_sub, purchase_id)
+        return {"settled": settled}

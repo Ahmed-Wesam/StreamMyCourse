@@ -41,7 +41,13 @@ class PurchaseRepositoryPort(Protocol):
         product_type: str,
         course_id: str | None,
         ttl_minutes: int,
-    ) -> None: ...
+    ) -> None:
+        """Delete TTL-expired pending rows, never one that reached the acquirer.
+
+        Rows with ``checkout_jwk`` or ``checkout_consumed_at`` set are kept: they are
+        the only record of a possible charge.
+        """
+        ...
 
     def has_fresh_pending_checkout(
         self,
@@ -60,7 +66,14 @@ class PurchaseRepositoryPort(Protocol):
         *,
         product_type: str,
         course_id: str | None,
-    ) -> None: ...
+    ) -> None:
+        """Roll back a pending reservation, never one that reached the acquirer.
+
+        Rows with ``checkout_jwk`` or ``checkout_consumed_at`` set are kept: a student
+        holding a live payment form (another tab) must not lose it, and a charge must
+        stay reconcilable.
+        """
+        ...
 
     def reserve_pending_checkout(
         self,
@@ -73,6 +86,45 @@ class PurchaseRepositoryPort(Protocol):
         ttl_minutes: int,
         provider: str = "bank_al_etihad",
     ) -> str: ...
+
+    def persist_checkout_binding_for_user(
+        self,
+        user_sub: str,
+        purchase_id: str,
+        checkout_jwk: dict,
+        checkout_jti: str | None = None,
+    ) -> str | None:
+        """Append one binding row per capture context; ``None`` when the purchase is not the caller's.
+
+        Also evicts every unconsumed binding past the per-purchase cap, which is what
+        bounds signature-verify work per ``checkout-complete``.
+        """
+        ...
+
+    def get_checkout_bindings_for_user(
+        self,
+        user_sub: str,
+        purchase_id: str,
+    ) -> dict | None:
+        """Unconsumed bindings newest-first plus amount/currency/status/consumed; ``None`` if foreign."""
+        ...
+
+    def consume_checkout_binding_for_user(
+        self,
+        user_sub: str,
+        purchase_id: str,
+        binding_id: str,
+    ) -> bool:
+        """Claim exactly one binding; ``True`` only for the first caller."""
+        ...
+
+    def settle_checkout_purchase_for_user(
+        self,
+        user_sub: str,
+        purchase_id: str,
+    ) -> bool:
+        """Flip the purchase-level settle guard; ``True`` only for the first callback."""
+        ...
 
 
 class CourseAccessPort(Protocol):

@@ -101,7 +101,11 @@ ORDER BY created_at DESC
 LIMIT 1
 """
 
-_DELETE_STALE_PENDING_CHECKOUT_SQL = """
+# Supersede a stale (TTL-expired) pending row so a new checkout can insert a fresh one.
+# Guarded: a row with ``checkout_jwk`` has already been handed to the acquirer, and a
+# row with ``checkout_consumed_at`` already settled, so either one is the only record of
+# a real charge. Both are left in place (see ``_SET_CHECKOUT_JWK_FOR_USER_SQL`` below).
+_DELETE_ABANDONED_CHECKOUT_SQL = """
 DELETE FROM purchases
 WHERE user_sub = %s AND environment = %s
   AND status = 'pending'
@@ -110,6 +114,8 @@ WHERE user_sub = %s AND environment = %s
     (product_type = 'course' AND course_id = %s::uuid)
     OR (product_type = 'bundle' AND course_id IS NULL)
   )
+  AND checkout_jwk IS NULL
+  AND checkout_consumed_at IS NULL
   AND updated_at <= (NOW() AT TIME ZONE 'UTC') - (INTERVAL '1 minute' * %s)
 """
 
@@ -133,6 +139,9 @@ WHERE id = %s::uuid
 LIMIT 1
 """
 
+# Rollback path: the billing edge calls this when it could not mint a capture context or
+# persist the binding. Same guard as the TTL delete — never remove a row that reached the
+# acquirer, or a live form in another tab loses its binding (and a paid charge its record).
 _DELETE_PENDING_CHECKOUT_SQL = """
 DELETE FROM purchases
 WHERE user_sub = %s AND environment = %s
@@ -142,6 +151,8 @@ WHERE user_sub = %s AND environment = %s
     (product_type = 'course' AND course_id = %s::uuid)
     OR (product_type = 'bundle' AND course_id IS NULL)
   )
+  AND checkout_jwk IS NULL
+  AND checkout_consumed_at IS NULL
 """
 
 _INSERT_PENDING_COURSE_PURCHASE_SQL = """
@@ -187,25 +198,74 @@ WHERE id IN (
 )
 """
 
-# Bank al Etihad checkout binding (Slice C). The billing edge has no DB access, so
-# these three statements are its only window onto the per-checkout JWK. Every one is
-# scoped by ``user_sub`` so a caller can never touch another student's row.
+# Bank al Etihad checkout bindings (Slice 2). The billing edge has no DB access, so
+# these statements are its only window onto the per-checkout JWKs. Every one is
+# scoped by ``user_sub`` — directly, or through a join on ``purchases`` — so a caller
+# can never read or touch another student's binding, and a foreign purchase is
+# indistinguishable from a missing one.
+#
+# **One row per capture context** (``app.checkout_bindings``, migration 0007). A second
+# ``checkout-session`` for the same pending purchase used to overwrite the row's single
+# ``purchases.checkout_jwk``, so paying on the older of two open forms failed forever
+# with ``400 invalid_result_token``.
+#
+# ``purchases.checkout_jwk`` is still written here as a **mirror**, and is not dropped
+# until 0008: both pending-delete statements (``_DELETE_ABANDONED_CHECKOUT_SQL`` for the
+# TTL, ``_DELETE_PENDING_CHECKOUT_SQL`` for the edge's rollback) carry
+# ``checkout_jwk IS NULL AND checkout_consumed_at IS NULL``. Once a JWK is stored the row
+# has been handed to the acquirer and the student may already have paid, so **no code
+# path deletes it** — and ``ON DELETE CASCADE`` would take its bindings with it. Such a
+# row is the only record of a possible charge and the row a late ``purchase.paid``
+# settles into; abandoned ones are left for the operator to reconcile (billing-ops
+# runbook), never swept. Widening either delete past that guard is a
+# charged-but-no-access regression.
 #
 # None of them touch ``updated_at``: that column is the pending-reservation TTL clock
 # (``has_fresh_pending_checkout`` / ``delete_stale_pending_checkout``), and a binding
 # read/write must not be able to extend or shorten a checkout reservation window.
+#
+# ``cart_id`` holds the acquirer-minted capture-context ``jti`` — the provider's own
+# cart/session reference, which is the only reconciliation key we can prove exists on
+# their side. ``COALESCE`` keeps a previously stored jti when a later persist has none
+# (a reused pending row whose second capture context omitted it).
 _SET_CHECKOUT_JWK_FOR_USER_SQL = """
 UPDATE purchases
-SET checkout_jwk = %s::jsonb
+SET checkout_jwk = %s::jsonb,
+    cart_id = COALESCE(%s, cart_id)
 WHERE id = %s::uuid
   AND user_sub = %s
   AND environment = %s
 RETURNING id::text
 """
 
-_GET_CHECKOUT_BINDING_FOR_USER_SQL = """
+# ``purchases.cart_id`` is VARCHAR(255). An over-long jti would raise on UPDATE, i.e.
+# *after* the acquirer already minted a session — the charged-but-no-access path this
+# work exists to remove. Drop such an id rather than truncating it: a truncated key
+# cannot be searched in the bank portal, so it would be worse than useless.
+_CART_ID_MAX_LENGTH = 255
+
+# Cap on unconsumed bindings per purchase. Each ``checkout-session`` inserts one row, so
+# without a cap a caller could inflate every ``checkout-complete`` into hundreds of
+# signature verifications (cheap CPU amplification). Three covers realistic tab counts
+# (two tabs plus one reload); a fourth concurrent form's token stops verifying, which is
+# cosmetic (``400``) and not financial — the row stays settleable.
+MAX_UNCONSUMED_CHECKOUT_BINDINGS = 3
+
+# ``INSERT ... SELECT`` rather than ``INSERT ... VALUES``: the row is only created when
+# the purchase is the caller's, in one statement, so there is no read-then-write window
+# and no way to attach a binding to a foreign purchase.
+_INSERT_CHECKOUT_BINDING_FOR_USER_SQL = """
+INSERT INTO checkout_bindings (purchase_id, checkout_jwk)
+SELECT id, %s::jsonb
+FROM purchases
+WHERE id = %s::uuid
+  AND user_sub = %s
+  AND environment = %s
+RETURNING id::text
+"""
+
+_GET_PURCHASE_CHECKOUT_STATE_FOR_USER_SQL = """
 SELECT
-    checkout_jwk,
     amount_minor,
     currency,
     status,
@@ -217,10 +277,79 @@ WHERE id = %s::uuid
 LIMIT 1
 """
 
-# Single conditional UPDATE: whoever flips NULL -> NOW() wins, everyone else sees
-# zero rows. Deliberately not read-then-write so concurrent checkout-complete
-# callbacks cannot both consume the same binding.
+# Newest first: ``checkout-complete`` tries the most recently issued form before older
+# ones, and stops at the first match. ``id`` is only a tiebreaker so two rows created in
+# the same instant still have a deterministic order (and therefore a deterministic
+# eviction victim).
+_LIST_UNCONSUMED_CHECKOUT_BINDINGS_SQL = """
+SELECT b.id::text, b.checkout_jwk
+FROM checkout_bindings b
+JOIN purchases p ON p.id = b.purchase_id
+WHERE b.purchase_id = %s::uuid
+  AND p.user_sub = %s
+  AND p.environment = %s
+  AND b.consumed_at IS NULL
+ORDER BY b.created_at DESC, b.id DESC
+LIMIT %s
+"""
+
+# Everything past the newest ``MAX_UNCONSUMED_CHECKOUT_BINDINGS`` rows is evicted. Kept
+# as a keep-list ``NOT IN (SELECT ... LIMIT n)`` rather than ``OFFSET``: Aurora DSQL
+# documents ``ORDER BY``/``LIMIT`` and subqueries in ``DELETE ... WHERE`` but not
+# ``OFFSET``, and this is the same shape ``_DELETE_PURCHASES_FOR_USER_SQL`` already runs.
+_DELETE_SUPERSEDED_CHECKOUT_BINDINGS_SQL = """
+DELETE FROM checkout_bindings
+WHERE purchase_id = %s::uuid
+  AND consumed_at IS NULL
+  AND id NOT IN (
+    SELECT id
+    FROM checkout_bindings
+    WHERE purchase_id = %s::uuid
+      AND consumed_at IS NULL
+    ORDER BY created_at DESC, id DESC
+    LIMIT %s
+  )
+"""
+
+# Only used when the unconsumed list came back empty: distinguishes "a form was issued for
+# this purchase" (retry must not be told its token is simply bad) from "no form was ever
+# persisted" (a genuine bad token). Deliberately *any* binding, not only a consumed one:
+# rows whose JWK is unusable are skipped during the list read, and a purchase that had a
+# form must still answer ``409`` rather than degrade to ``400``. Cheap, and only on that
+# rare path.
+_ANY_CHECKOUT_BINDING_SQL = """
+SELECT 1
+FROM checkout_bindings
+WHERE purchase_id = %s::uuid
+LIMIT 1
+"""
+
+# Single conditional UPDATE: whoever flips NULL -> NOW() wins, everyone else sees zero
+# rows. Deliberately not read-then-write so concurrent ``checkout-complete`` callbacks
+# cannot both consume the same binding.
+#
+# Ownership rides inside the statement as a plain ``IN (SELECT ...)`` — the same form
+# ``_DELETE_PURCHASES_FOR_USER_SQL`` already runs on DSQL — so a binding id from another
+# purchase, or another student's purchase, matches nothing with no extra round trip.
 _CONSUME_CHECKOUT_BINDING_FOR_USER_SQL = """
+UPDATE checkout_bindings
+SET consumed_at = NOW()
+WHERE consumed_at IS NULL
+  AND id = %s::uuid
+  AND purchase_id = %s::uuid
+  AND purchase_id IN (
+    SELECT id FROM purchases
+    WHERE id = %s::uuid
+      AND user_sub = %s
+      AND environment = %s
+  )
+RETURNING id::text
+"""
+
+# The "this purchase settled once" guard, and the single source of truth for
+# ``409 already_completed``: per-binding ``consumed_at`` says which form was redeemed,
+# this says whether the purchase was settled at all.
+_SETTLE_CHECKOUT_PURCHASE_SQL = """
 UPDATE purchases
 SET checkout_consumed_at = NOW()
 WHERE checkout_consumed_at IS NULL
@@ -439,7 +568,7 @@ class PurchaseRdsRepository:
         def body() -> None:
             cur = conn.cursor()
             cur.execute(
-                _DELETE_STALE_PENDING_CHECKOUT_SQL,
+                _DELETE_ABANDONED_CHECKOUT_SQL,
                 (
                     normalized_sub,
                     self._deployment_environment,
@@ -564,7 +693,7 @@ class PurchaseRdsRepository:
             cur = conn.cursor()
             cur.execute(_USER_SUB_FOR_UPDATE_SQL, (normalized_sub,))
             cur.execute(
-                _DELETE_STALE_PENDING_CHECKOUT_SQL,
+                _DELETE_ABANDONED_CHECKOUT_SQL,
                 (
                     normalized_sub,
                     self._deployment_environment,
@@ -639,19 +768,174 @@ class PurchaseRdsRepository:
             (user_sub,),
         )
 
-    # --- Bank al Etihad checkout binding (Slice C) -------------------------
+    # --- Bank al Etihad checkout bindings (Slice 2) ------------------------
 
-    def set_checkout_jwk_for_user(
+    def persist_checkout_binding_for_user(
         self,
         user_sub: str,
         purchase_id: str,
         checkout_jwk: dict[str, Any],
-    ) -> bool:
-        """Store the capture-context JWK on the caller's own purchase row.
+        checkout_jti: str | None = None,
+    ) -> str | None:
+        """Append one binding row for the caller's own purchase; return its id.
 
-        Returns ``False`` when no row matched (unknown purchase *or* a purchase
-        owned by someone else) so the caller can fail closed without leaking
-        which of the two it was.
+        Returns ``None`` when no purchase matched (unknown purchase *or* a purchase
+        owned by someone else) so the caller can fail closed without leaking which of
+        the two it was.
+
+        Three statements in one transaction: insert the binding, keep
+        ``purchases.checkout_jwk`` as the mirror the pending-delete guards read, and
+        evict every unconsumed binding past ``MAX_UNCONSUMED_CHECKOUT_BINDINGS``
+        (newest kept). The eviction is what bounds signature-verify work per
+        ``checkout-complete``, so it is part of the write, not a background sweep.
+        """
+        normalized_sub = (user_sub or "").strip()
+        pid = (purchase_id or "").strip()
+        if not normalized_sub or not pid:
+            return None
+        normalized_jti = checkout_jti.strip() if isinstance(checkout_jti, str) else ""
+        if len(normalized_jti) > _CART_ID_MAX_LENGTH:
+            logger.warning(
+                "checkout_jti_too_long purchase_id=%s length=%s",
+                pid,
+                len(normalized_jti),
+            )
+            normalized_jti = ""
+        conn = self._connection()
+
+        def body() -> str | None:
+            cur = conn.cursor()
+            cur.execute(
+                _INSERT_CHECKOUT_BINDING_FOR_USER_SQL,
+                (
+                    json.dumps(checkout_jwk),
+                    pid,
+                    normalized_sub,
+                    self._deployment_environment,
+                ),
+            )
+            inserted = cur.fetchone()
+            if inserted is None:
+                # Unknown purchase or another student's: nothing was written.
+                return None
+            cur.execute(
+                _SET_CHECKOUT_JWK_FOR_USER_SQL,
+                (
+                    json.dumps(checkout_jwk),
+                    normalized_jti or None,
+                    pid,
+                    normalized_sub,
+                    self._deployment_environment,
+                ),
+            )
+            # Keep the newest MAX_UNCONSUMED bindings; evict the rest. One statement, so
+            # there is no window where the set is larger than the cap.
+            cur.execute(
+                _DELETE_SUPERSEDED_CHECKOUT_BINDINGS_SQL,
+                (pid, pid, MAX_UNCONSUMED_CHECKOUT_BINDINGS),
+            )
+            return str(inserted[0])
+
+        return run_transaction(conn, body)
+
+    def get_checkout_bindings_for_user(
+        self,
+        user_sub: str,
+        purchase_id: str,
+    ) -> dict[str, Any] | None:
+        """Read the unconsumed bindings (newest first) plus amount/currency/status/consumed.
+
+        ``None`` means the purchase is unknown *or* belongs to someone else — the two
+        are deliberately indistinguishable. The join on ``purchases`` is what enforces
+        that, so a foreign purchase reads no bindings at all.
+        """
+        normalized_sub = (user_sub or "").strip()
+        pid = (purchase_id or "").strip()
+        if not normalized_sub or not pid:
+            return None
+        cur = self._execute(
+            _GET_PURCHASE_CHECKOUT_STATE_FOR_USER_SQL,
+            (pid, normalized_sub, self._deployment_environment),
+        )
+        row = cur.fetchone()
+        if row is None:
+            return None
+        amount_minor, currency, status, consumed = row
+        cur.execute(
+            _LIST_UNCONSUMED_CHECKOUT_BINDINGS_SQL,
+            (
+                pid,
+                normalized_sub,
+                self._deployment_environment,
+                MAX_UNCONSUMED_CHECKOUT_BINDINGS,
+            ),
+        )
+        bindings: list[dict[str, Any]] = []
+        for binding_row in cur.fetchall() or []:
+            binding_id, checkout_jwk = binding_row
+            parsed_jwk = _jsonb_to_dict(checkout_jwk)
+            if parsed_jwk is None:
+                # A row without a usable key can verify nothing; skip it rather than
+                # handing the edge an object it would have to reject.
+                continue
+            bindings.append({"binding_id": str(binding_id), "checkout_jwk": parsed_jwk})
+        already_consumed = False
+        if not bindings and not consumed:
+            # Nothing usable left to verify but the purchase is not settled. Two cases,
+            # both of which must not degrade to a bad-token ``400``:
+            #   * a binding was redeemed and the settle step did not finish -> ``409``;
+            #   * bindings exist but their JWK is unusable (skipped above) -> a form was
+            #     issued, so the caller must not be told its token is simply wrong.
+            cur.execute(_ANY_CHECKOUT_BINDING_SQL, (pid,))
+            already_consumed = cur.fetchone() is not None
+        return {
+            "bindings": bindings,
+            "amount_minor": int(amount_minor),
+            "currency": str(currency),
+            "status": str(status),
+            "consumed": bool(consumed) or already_consumed,
+        }
+
+    def consume_checkout_binding_for_user(
+        self,
+        user_sub: str,
+        purchase_id: str,
+        binding_id: str,
+    ) -> bool:
+        """Atomically claim one binding; ``True`` only for the first caller."""
+        normalized_sub = (user_sub or "").strip()
+        pid = (purchase_id or "").strip()
+        bid = (binding_id or "").strip()
+        if not normalized_sub or not pid or not bid:
+            return False
+        conn = self._connection()
+
+        def body() -> bool:
+            cur = conn.cursor()
+            cur.execute(
+                _CONSUME_CHECKOUT_BINDING_FOR_USER_SQL,
+                (
+                    bid,
+                    pid,
+                    pid,
+                    normalized_sub,
+                    self._deployment_environment,
+                ),
+            )
+            return cur.fetchone() is not None
+
+        return run_transaction(conn, body)
+
+    def settle_checkout_purchase_for_user(
+        self,
+        user_sub: str,
+        purchase_id: str,
+    ) -> bool:
+        """Flip the purchase-level settle guard; ``True`` only for the first callback.
+
+        This stays the single source of truth for ``409 already_completed``: per-binding
+        ``consumed_at`` records which form was redeemed, this records that the purchase
+        settled at all.
         """
         normalized_sub = (user_sub or "").strip()
         pid = (purchase_id or "").strip()
@@ -662,60 +946,7 @@ class PurchaseRdsRepository:
         def body() -> bool:
             cur = conn.cursor()
             cur.execute(
-                _SET_CHECKOUT_JWK_FOR_USER_SQL,
-                (
-                    json.dumps(checkout_jwk),
-                    pid,
-                    normalized_sub,
-                    self._deployment_environment,
-                ),
-            )
-            return cur.fetchone() is not None
-
-        return run_transaction(conn, body)
-
-    def get_checkout_binding_for_user(
-        self,
-        user_sub: str,
-        purchase_id: str,
-    ) -> dict[str, Any] | None:
-        """Read the JWK plus amount/currency/status/consumed for one owned purchase."""
-        normalized_sub = (user_sub or "").strip()
-        pid = (purchase_id or "").strip()
-        if not normalized_sub or not pid:
-            return None
-        cur = self._execute(
-            _GET_CHECKOUT_BINDING_FOR_USER_SQL,
-            (pid, normalized_sub, self._deployment_environment),
-        )
-        row = cur.fetchone()
-        if row is None:
-            return None
-        checkout_jwk, amount_minor, currency, status, consumed = row
-        return {
-            "checkout_jwk": _jsonb_to_dict(checkout_jwk),
-            "amount_minor": int(amount_minor),
-            "currency": str(currency),
-            "status": str(status),
-            "consumed": bool(consumed),
-        }
-
-    def consume_checkout_binding_for_user(
-        self,
-        user_sub: str,
-        purchase_id: str,
-    ) -> bool:
-        """Atomically claim the binding; ``True`` only for the first caller."""
-        normalized_sub = (user_sub or "").strip()
-        pid = (purchase_id or "").strip()
-        if not normalized_sub or not pid:
-            return False
-        conn = self._connection()
-
-        def body() -> bool:
-            cur = conn.cursor()
-            cur.execute(
-                _CONSUME_CHECKOUT_BINDING_FOR_USER_SQL,
+                _SETTLE_CHECKOUT_PURCHASE_SQL,
                 (normalized_sub, pid, self._deployment_environment),
             )
             return cur.fetchone() is not None

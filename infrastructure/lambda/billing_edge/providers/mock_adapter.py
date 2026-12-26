@@ -23,6 +23,11 @@ MOCK_CHECKOUT_JWK: dict[str, str] = {
     "e": "AQAB",
 }
 
+# Deterministic stand-in for the acquirer-minted capture-context ``jti`` so tests can
+# assert that the edge persists and logs it. The live adapter reads the real value
+# out of the capture context; nothing here is trusted for verification.
+MOCK_CHECKOUT_JTI = "MOCK-CHECKOUT-JTI"
+
 
 class MockPaymentAdapter:
     """Fake payment provider for local runs and CI.
@@ -49,6 +54,7 @@ class MockPaymentAdapter:
             sdk_url=_MOCK_SDK_URL,
             integrity="sha384-mock",
             checkout_jwk=dict(MOCK_CHECKOUT_JWK),
+            checkout_jti=MOCK_CHECKOUT_JTI,
         )
 
     def complete_checkout(

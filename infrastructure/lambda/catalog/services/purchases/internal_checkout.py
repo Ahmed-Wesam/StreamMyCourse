@@ -85,7 +85,7 @@ def handle_internal_purchase_rollback(
     return {"rolledBack": True}
 
 
-_CHECKOUT_BINDING_OPS = frozenset({"persist", "load", "consume"})
+_CHECKOUT_BINDING_OPS = frozenset({"persist", "load", "consume", "settle"})
 
 
 def _op_from_event(event: Dict[str, Any]) -> str:
@@ -99,17 +99,31 @@ def _checkout_jwk_from_event(event: Dict[str, Any]) -> Dict[str, Any]:
     return raw
 
 
+def _checkout_jti_from_event(event: Dict[str, Any]) -> str | None:
+    """Optional acquirer-minted capture-context id; anything unusable becomes ``None``."""
+    raw = event.get("checkoutJti") or event.get("checkout_jti")
+    if not isinstance(raw, str):
+        return None
+    normalized = raw.strip()
+    return normalized or None
+
+
+def _binding_id_from_event(event: Dict[str, Any]) -> str:
+    return str(event.get("bindingId") or event.get("binding_id") or "").strip()
+
+
 def handle_internal_checkout_binding(
     event: Dict[str, Any],
     *,
     checkout_service: PurchaseCheckoutService,
 ) -> Dict[str, Any]:
-    """Bank al Etihad per-checkout JWK binding: ``persist`` / ``load`` / ``consume``.
+    """Bank al Etihad per-checkout JWK bindings: ``persist`` / ``load`` / ``consume`` / ``settle``.
 
     The billing edge owns no database connection, so it round-trips the
-    capture-context JWK through the catalog here. Every op is scoped to
-    ``userSub``; ``consume`` is a single conditional UPDATE so a replayed
-    ``checkout-complete`` callback cannot verify twice.
+    capture-context JWKs through the catalog here. Every op is scoped to
+    ``userSub``; ``consume`` names one binding row and is a single conditional
+    UPDATE so a replayed ``checkout-complete`` callback cannot verify twice;
+    ``settle`` flips the purchase-level guard that produces ``409 already_completed``.
     """
     user_sub = _user_sub_from_event(event)
     purchase_id = _purchase_id_from_event(event)
@@ -120,7 +134,7 @@ def handle_internal_checkout_binding(
         raise ValueError("purchaseId is required for billing.checkout_binding")
     if op not in _CHECKOUT_BINDING_OPS:
         raise ValueError(
-            "op must be one of persist, load, consume for billing.checkout_binding"
+            "op must be one of persist, load, consume, settle for billing.checkout_binding"
         )
 
     if op == "persist":
@@ -128,13 +142,23 @@ def handle_internal_checkout_binding(
             user_sub,
             purchase_id=purchase_id,
             checkout_jwk=_checkout_jwk_from_event(event),
+            checkout_jti=_checkout_jti_from_event(event),
         )
     if op == "consume":
+        binding_id = _binding_id_from_event(event)
+        if not binding_id:
+            raise ValueError("bindingId is required for billing.checkout_binding consume")
         return checkout_service.consume_checkout_binding(
             user_sub,
             purchase_id=purchase_id,
+            binding_id=binding_id,
         )
-    return checkout_service.load_checkout_binding(
+    if op == "settle":
+        return checkout_service.settle_checkout_purchase(
+            user_sub,
+            purchase_id=purchase_id,
+        )
+    return checkout_service.load_checkout_bindings(
         user_sub,
         purchase_id=purchase_id,
     )

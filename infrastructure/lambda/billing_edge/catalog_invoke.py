@@ -161,14 +161,18 @@ def invoke_billing_checkout_rollback(
         )
 
 
-# --- Bank al Etihad per-checkout JWK binding (Slice G) ---------------------
+# --- Bank al Etihad per-checkout JWK bindings (Slice 2) --------------------
 #
-# The edge holds no database connection, so the one-time capture-context JWK
-# lives on the pending purchase in RDS and is driven through catalog here.
+# The edge holds no database connection, so the one-time capture-context JWKs live
+# in ``app.checkout_bindings`` and are driven through catalog here.
 # ``persist`` raises ``ValueError`` inside the catalog when the purchase is not
 # the caller's (or has no row yet); that surfaces as a Lambda ``FunctionError``
 # and therefore as :class:`CatalogInvokeError` — callers must treat it as
 # "do not proceed", never as a soft warning.
+#
+# ``persist`` returns the new ``bindingId``; ``consume`` names the binding the
+# edge just verified, so exactly one row is redeemed; ``settle`` flips the
+# purchase-level guard that keeps ``409 already_completed`` single-sourced.
 
 
 def invoke_checkout_binding_persist(
@@ -176,9 +180,10 @@ def invoke_checkout_binding_persist(
     user_sub: str,
     purchase_id: str,
     checkout_jwk: Dict[str, Any],
+    checkout_jti: str | None = None,
     catalog_lambda_arn: str,
 ) -> Dict[str, Any]:
-    """Store the checkout JWK on the caller's pending purchase."""
+    """Append a checkout binding (and record the acquirer-minted jti) for the caller."""
     return _invoke_catalog_internal(
         internal=_INTERNAL_CHECKOUT_BINDING,
         user_sub=user_sub,
@@ -187,6 +192,7 @@ def invoke_checkout_binding_persist(
             "op": "persist",
             "purchaseId": purchase_id,
             "checkoutJwk": checkout_jwk,
+            "checkoutJti": checkout_jti,
         },
     )
 
@@ -197,7 +203,7 @@ def invoke_checkout_binding_load(
     purchase_id: str,
     catalog_lambda_arn: str,
 ) -> Dict[str, Any]:
-    """Read the JWK, expected amount/currency, and consumed flag for a purchase."""
+    """Read the unconsumed bindings (newest first) plus amount/currency/consumed."""
     return _invoke_catalog_internal(
         internal=_INTERNAL_CHECKOUT_BINDING,
         user_sub=user_sub,
@@ -210,12 +216,32 @@ def invoke_checkout_binding_consume(
     *,
     user_sub: str,
     purchase_id: str,
+    binding_id: str,
     catalog_lambda_arn: str,
 ) -> Dict[str, Any]:
-    """Claim the binding exactly once; ``{"consumed": False}`` means a replay lost."""
+    """Claim one binding exactly once; ``{"consumed": False}`` means a replay lost."""
     return _invoke_catalog_internal(
         internal=_INTERNAL_CHECKOUT_BINDING,
         user_sub=user_sub,
         catalog_lambda_arn=catalog_lambda_arn,
-        extra={"op": "consume", "purchaseId": purchase_id},
+        extra={
+            "op": "consume",
+            "purchaseId": purchase_id,
+            "bindingId": binding_id,
+        },
+    )
+
+
+def invoke_checkout_purchase_settle(
+    *,
+    user_sub: str,
+    purchase_id: str,
+    catalog_lambda_arn: str,
+) -> Dict[str, Any]:
+    """Flip ``purchases.checkout_consumed_at``; ``{"settled": False}`` means a replay lost."""
+    return _invoke_catalog_internal(
+        internal=_INTERNAL_CHECKOUT_BINDING,
+        user_sub=user_sub,
+        catalog_lambda_arn=catalog_lambda_arn,
+        extra={"op": "settle", "purchaseId": purchase_id},
     )

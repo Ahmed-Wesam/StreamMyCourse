@@ -421,6 +421,21 @@ def _checkout_jwk_from_payload(payload: dict[str, Any]) -> dict[str, Any]:
     return jwk
 
 
+def _checkout_jti_from_payload(payload: dict[str, Any]) -> str | None:
+    """Return the capture-context ``jti`` when it is a usable string.
+
+    The acquirer mints this, so it is the reconciliation key an operator can search
+    the bank portal by. A capture context without one is still a usable checkout —
+    the JWK is what verification depends on — so a missing or malformed ``jti``
+    degrades to ``None`` instead of failing the session.
+    """
+    jti = payload.get("jti")
+    if not isinstance(jti, str):
+        return None
+    normalized = jti.strip()
+    return normalized or None
+
+
 class BankAlEtihadAdapter:
     """Live Payments+ (CyberSource Unified Checkout) adapter.
 
@@ -532,13 +547,17 @@ class BankAlEtihadAdapter:
         if not isinstance(client_library, str) or not client_library.strip():
             raise BillingUnconfiguredError("capture context response has no clientLibrary")
 
-        checkout_jwk = _checkout_jwk_from_payload(_capture_context_payload(token))
+        # One decode feeds both the per-checkout JWK and the acquirer-minted jti.
+        payload = _capture_context_payload(token)
+        checkout_jwk = _checkout_jwk_from_payload(payload)
+        checkout_jti = _checkout_jti_from_payload(payload)
         integrity = envelope.get("clientLibraryIntegrity")
         return CheckoutSessionResult(
             checkout_id=token.strip(),
             sdk_url=client_library.strip(),
             integrity=integrity.strip() if isinstance(integrity, str) and integrity.strip() else None,
             checkout_jwk=checkout_jwk,
+            checkout_jti=checkout_jti,
         )
 
     # -- result verification ------------------------------------------------
