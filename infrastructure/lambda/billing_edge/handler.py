@@ -724,6 +724,109 @@ def _verify_against_bindings(
     )
 
 
+def _settle_enqueue_and_consume(
+    *,
+    user_sub: str,
+    purchase_id: str,
+    binding_id: str,
+    catalog_lambda_arn: str,
+    domain_event: BillingDomainEvent,
+    queue_url: str,
+    request_id: str,
+    cors_origin: str | None,
+) -> Dict[str, Any] | None:
+    """Run the post-verification steps in the only safe order: settle → enqueue → consume.
+
+    Each position is load-bearing, so this helper exists to make the order explicit and
+    keep it from drifting:
+
+    * **settle first.** It is the "this purchase settled once" guard that produces
+      ``409 already_completed``. Enqueueing before it would let two concurrent tabs both
+      enqueue a fulfillment event before the guard flips.
+    * **enqueue second, consume last.** A failed SQS send then leaves the binding
+      unconsumed, so the shopper's browser retry re-verifies and finishes the job. The
+      reverse failure is safe too: if the enqueue succeeds and the consume claim is lost,
+      the retry enqueues the *same* ``provider_event_id`` and the fulfillment worker
+      collapses it via ``UNIQUE (provider, provider_event_id)``.
+
+    Returns a ready-made error response, or ``None`` when the sequence completed and the
+    caller should answer ``200``.
+    """
+    try:
+        settled = _invoke_checkout_purchase_settle(
+            user_sub=user_sub,
+            purchase_id=purchase_id,
+            catalog_lambda_arn=catalog_lambda_arn,
+        )
+    except CatalogInvokeError:
+        return _error_response(503, "billing_unconfigured", "Billing is not configured", cors_origin=cors_origin)
+
+    if settled.get("settled") is not True:
+        # Another callback for this purchase already settled it (possibly on the other
+        # tab's binding). One purchase, one fulfillment event.
+        logger.info(
+            "checkout_complete_already_settled requestId=%s purchase_id=%s binding_id=%s",
+            request_id,
+            purchase_id,
+            binding_id,
+        )
+        return _error_response(
+            409,
+            "already_completed",
+            "This checkout was already completed",
+            cors_origin=cors_origin,
+        )
+
+    try:
+        _enqueue_domain_events([domain_event], queue_url=queue_url)
+    except EnqueueError:
+        # The binding is deliberately still unconsumed, so the shopper's retry works:
+        # this is recoverable by the browser, not only by an operator from the logs.
+        logger.error(
+            "checkout_complete_enqueue_failed requestId=%s purchase_id=%s event_type=%s "
+            "provider_event_id=%s",
+            request_id,
+            purchase_id,
+            domain_event.event_type,
+            domain_event.provider_event_id,
+        )
+        return _error_response(
+            500,
+            "enqueue_failed",
+            "Payment was verified but fulfillment could not be scheduled",
+            cors_origin=cors_origin,
+        )
+
+    try:
+        claimed = _invoke_checkout_binding_consume(
+            user_sub=user_sub,
+            purchase_id=purchase_id,
+            binding_id=binding_id,
+            catalog_lambda_arn=catalog_lambda_arn,
+        )
+    except CatalogInvokeError:
+        return _error_response(503, "billing_unconfigured", "Billing is not configured", cors_origin=cors_origin)
+
+    if claimed.get("consumed") is not True:
+        # The purchase is settled and the event is enqueued; only this binding was already
+        # redeemed. The event we just enqueued carries the same ``provider_event_id`` as
+        # the winner's, so the worker records it once and grants once.
+        logger.info(
+            "checkout_complete_lost_race requestId=%s purchase_id=%s binding_id=%s",
+            request_id,
+            purchase_id,
+            binding_id,
+        )
+        return _error_response(
+            409,
+            "already_completed",
+            "This checkout was already completed",
+            cors_origin=cors_origin,
+        )
+
+    return None
+
+
 def _handle_checkout_complete(
     event: Dict[str, Any],
     provider: PaymentProviderPort,
@@ -731,11 +834,12 @@ def _handle_checkout_complete(
 ) -> Dict[str, Any]:
     """Verify the shopper-returned result JWT and enqueue the purchase outcome.
 
-    Order is load → verify → consume → settle → enqueue. Verification happens before
-    anything is consumed so a forged or stale token cannot burn a legitimate checkout,
-    consume marks exactly the binding that verified, and settle flips the purchase-level
-    guard before enqueue so a replayed callback can never produce a second fulfillment
-    event.
+    Order is load → verify → settle → enqueue → consume. Verification happens before
+    anything is consumed so a forged or stale token cannot burn a legitimate checkout;
+    settle then flips the purchase-level guard before the enqueue so a replayed callback
+    can never produce a second fulfillment event; the enqueue runs before the consume so a
+    failed SQS send leaves the binding unconsumed and the browser retry can finish the job
+    (see ``_settle_enqueue_and_consume`` for why each step sits where it does).
 
     The SPA sends only ``purchaseId`` + ``resultJwt``, so the binding is resolved
     **server-side**: every unconsumed binding for this purchase is tried newest-first and
@@ -815,55 +919,6 @@ def _handle_checkout_complete(
         return verified
     binding_id, completion = verified
 
-    try:
-        claimed = _invoke_checkout_binding_consume(
-            user_sub=user_sub,
-            purchase_id=purchase_id,
-            binding_id=binding_id,
-            catalog_lambda_arn=catalog_arn,
-        )
-    except CatalogInvokeError:
-        return _error_response(503, "billing_unconfigured", "Billing is not configured", cors_origin=cors)
-
-    if claimed.get("consumed") is not True:
-        logger.info(
-            "checkout_complete_lost_race requestId=%s purchase_id=%s binding_id=%s",
-            _request_id(event),
-            purchase_id,
-            binding_id,
-        )
-        return _error_response(
-            409,
-            "already_completed",
-            "This checkout was already completed",
-            cors_origin=cors,
-        )
-
-    try:
-        settled = _invoke_checkout_purchase_settle(
-            user_sub=user_sub,
-            purchase_id=purchase_id,
-            catalog_lambda_arn=catalog_arn,
-        )
-    except CatalogInvokeError:
-        return _error_response(503, "billing_unconfigured", "Billing is not configured", cors_origin=cors)
-
-    if settled.get("settled") is not True:
-        # Another callback for this purchase already settled it (possibly on the other
-        # tab's binding). One purchase, one fulfillment event.
-        logger.info(
-            "checkout_complete_already_settled requestId=%s purchase_id=%s binding_id=%s",
-            _request_id(event),
-            purchase_id,
-            binding_id,
-        )
-        return _error_response(
-            409,
-            "already_completed",
-            "This checkout was already completed",
-            cors_origin=cors,
-        )
-
     status = "paid" if completion.status == "paid" else "failed"
     domain_event = _completion_event(
         completion=completion,
@@ -873,25 +928,18 @@ def _handle_checkout_complete(
         environment=cfg.deployment_environment,
     )
 
-    try:
-        _enqueue_domain_events([domain_event], queue_url=str(cfg.fulfillment_queue_url or ""))
-    except EnqueueError:
-        # The binding is already consumed, so a retry will report 409: the event
-        # has to be replayed by an operator from the logs, not by the browser.
-        logger.error(
-            "checkout_complete_enqueue_failed requestId=%s purchase_id=%s event_type=%s "
-            "provider_event_id=%s",
-            _request_id(event),
-            purchase_id,
-            domain_event.event_type,
-            domain_event.provider_event_id,
-        )
-        return _error_response(
-            500,
-            "enqueue_failed",
-            "Payment was verified but fulfillment could not be scheduled",
-            cors_origin=cors,
-        )
+    failure = _settle_enqueue_and_consume(
+        user_sub=user_sub,
+        purchase_id=purchase_id,
+        binding_id=binding_id,
+        catalog_lambda_arn=catalog_arn,
+        domain_event=domain_event,
+        queue_url=str(cfg.fulfillment_queue_url or ""),
+        request_id=_request_id(event),
+        cors_origin=cors,
+    )
+    if failure is not None:
+        return failure
 
     logger.info(
         "checkout_complete_verified requestId=%s purchase_id=%s status=%s "

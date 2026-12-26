@@ -204,10 +204,21 @@ def _patch_checkout_complete(
     settle: Dict[str, Any] | None = None,
     enqueued: list[Any] | None = None,
     enqueue_error: bool = False,
+    enqueue_failures: int = 0,
+    call_order: list[str] | None = None,
 ) -> tuple[_RecordingProvider, list[Any], list[Dict[str, Any]]]:
+    """Wire the checkout-complete collaborators.
+
+    ``enqueue_error`` fails every SQS send; ``enqueue_failures`` fails only the first N,
+    which is what a transient SQS outage followed by a browser retry looks like.
+    ``call_order`` records the order the catalog/SQS steps ran in, so the settle → enqueue
+    → consume invariant can be asserted directly instead of inferred.
+    """
     active_provider = provider or _RecordingProvider()
     events: list[Any] = enqueued if enqueued is not None else []
     consume_calls: list[Dict[str, Any]] = []
+    remaining_failures = {"n": enqueue_failures}
+    order: list[str] = call_order if call_order is not None else []
 
     monkeypatch.setattr(billing_handler, "_load_config", lambda: _edge_config())
     monkeypatch.setattr(billing_handler, "_get_payment_provider", lambda _cfg: active_provider)
@@ -219,18 +230,20 @@ def _patch_checkout_complete(
     monkeypatch.setattr(
         billing_handler,
         "_invoke_checkout_binding_consume",
-        lambda **kw: consume_calls.append(kw) or (
-            consume if consume is not None else {"consumed": True}
-        ),
+        lambda **kw: consume_calls.append(kw)
+        or order.append("consume")
+        or (consume if consume is not None else {"consumed": True}),
     )
     monkeypatch.setattr(
         billing_handler,
         "_invoke_checkout_purchase_settle",
-        lambda **kw: settle if settle is not None else {"settled": True},
+        lambda **kw: order.append("settle") or (settle if settle is not None else {"settled": True}),
     )
 
     def _enqueue(events_arg: list[Any], *, queue_url: str) -> None:
-        if enqueue_error:
+        order.append("enqueue")
+        if enqueue_error or remaining_failures["n"] > 0:
+            remaining_failures["n"] -= 1
             raise EnqueueError("sqs down")
         assert queue_url == _QUEUE_URL
         events.extend(events_arg)
@@ -998,9 +1011,15 @@ def test_checkout_complete_provider_tran_ref_missing_falls_back_to_purchase_id(
     assert events[0].provider_tran_ref is None
 
 
-def test_checkout_complete_lost_race_does_not_enqueue(
+def test_checkout_complete_lost_race_returns_409_after_enqueue(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    """Slice 1: the enqueue now runs *before* the consume claim.
+
+    Losing the consume race therefore still enqueues one event — the retry that lost is
+    the same ``provider_event_id`` as the winner, so the worker's
+    ``UNIQUE (provider, provider_event_id)`` collapses it. The caller still gets ``409``.
+    """
     _provider, events, consume_calls = _patch_checkout_complete(
         monkeypatch,
         consume={"consumed": False},
@@ -1011,35 +1030,139 @@ def test_checkout_complete_lost_race_does_not_enqueue(
     assert resp["statusCode"] == 409
     assert _parse_body(resp)["code"] == "already_completed"
     assert len(consume_calls) == 1
-    assert events == []
+    assert len(events) == 1
+
+
+def test_checkout_complete_lost_consume_race_enqueues_the_dedupable_event_id(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The duplicate enqueued by a losing consume claim must be the *same* event id.
+
+    This is what makes the reversed failure safe: a retry that loses the consume race
+    records one row, not a second fulfillment, because ``_insert_webhook_event`` uses
+    ``ON CONFLICT (provider, provider_event_id) DO NOTHING``.
+    """
+    _provider, events, _consume_calls = _patch_checkout_complete(
+        monkeypatch,
+        consume={"consumed": False},
+    )
+
+    resp = billing_handler.lambda_handler(_checkout_complete_event(), None)
+    assert resp["statusCode"] == 409
+
+    # What a second callback for the same transaction would produce.
+    _provider2, retry_events, _retry_consume = _patch_checkout_complete(monkeypatch)
+    retry = billing_handler.lambda_handler(_checkout_complete_event(), None)
+
+    assert retry["statusCode"] == 200
+    assert len(events) == 1
+    assert len(retry_events) == 1
+    assert events[0].provider_event_id == retry_events[0].provider_event_id
+    assert events[0].provider_event_id == "bank_al_etihad:TRAN-1:paid"
 
 
 def test_checkout_complete_lost_settle_race_does_not_enqueue(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """A concurrent callback that already settled the purchase wins: 409, no second event."""
+    """A concurrent callback that already settled the purchase wins: 409, no second event.
+
+    Slice 1 ordering constraint: ``settle`` stays *before* the enqueue, so a callback that
+    loses the settle guard never enqueues and never consumes.
+    """
+    call_order: list[str] = []
     _provider, events, consume_calls = _patch_checkout_complete(
         monkeypatch,
         settle={"settled": False},
+        call_order=call_order,
     )
 
     resp = billing_handler.lambda_handler(_checkout_complete_event(), None)
 
     assert resp["statusCode"] == 409
     assert _parse_body(resp)["code"] == "already_completed"
-    assert len(consume_calls) == 1
+    assert call_order == ["settle"]
+    assert consume_calls == []
     assert events == []
 
 
 def test_checkout_complete_enqueue_failure_returns_500(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    _patch_checkout_complete(monkeypatch, enqueue_error=True)
+    """Slice 1 contract change: a failed enqueue no longer consumes the binding.
+
+    Before this slice the binding was consumed *before* the SQS send, so a failed send
+    left the purchase permanently unreachable from the browser (retry -> ``409``) and the
+    event only replayable by an operator from CloudWatch. The binding must now stay
+    unconsumed so the shopper's retry can finish the job.
+    """
+    call_order: list[str] = []
+    _provider, events, consume_calls = _patch_checkout_complete(
+        monkeypatch,
+        enqueue_error=True,
+        call_order=call_order,
+    )
 
     resp = billing_handler.lambda_handler(_checkout_complete_event(), None)
 
     assert resp["statusCode"] == 500
     assert _parse_body(resp)["code"] == "enqueue_failed"
+    assert call_order == ["settle", "enqueue"]
+    assert consume_calls == []
+    assert events == []
+
+
+def test_checkout_complete_enqueue_failure_stays_retryable(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Flaw 8: a transient SQS failure must be recoverable by the browser, not an operator.
+
+    The first attempt fails at the enqueue (500). Because the binding was never consumed
+    and the settle guard is the only thing already flipped, the shopper's retry re-verifies
+    against the same binding, enqueues, and completes.
+    """
+    call_order: list[str] = []
+    provider, events, consume_calls = _patch_checkout_complete(
+        monkeypatch,
+        enqueue_failures=1,
+        call_order=call_order,
+    )
+
+    first = billing_handler.lambda_handler(_checkout_complete_event(), None)
+
+    assert first["statusCode"] == 500
+    assert _parse_body(first)["code"] == "enqueue_failed"
+    assert consume_calls == []
+    assert events == []
+
+    retry = billing_handler.lambda_handler(_checkout_complete_event(), None)
+
+    assert retry["statusCode"] == 200
+    assert _parse_body(retry) == {"status": "paid"}
+    # The retry consumed the very binding the failed attempt left untouched.
+    assert len(consume_calls) == 1
+    assert consume_calls[0]["binding_id"] == _BINDING_ID
+    assert len(events) == 1
+    assert events[0].provider_event_id == "bank_al_etihad:TRAN-1:paid"
+    assert len(provider.complete_calls) == 2
+    assert call_order == ["settle", "enqueue", "settle", "enqueue", "consume"]
+
+
+def test_checkout_complete_orders_settle_then_enqueue_then_consume(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The ordering invariant itself, pinned in one place.
+
+    Only ``consume`` moved relative to the pre-slice-1 order. ``settle`` must stay ahead
+    of the enqueue: it is the "settled once" guard, and enqueueing before it would let two
+    concurrent tabs enqueue two fulfillment events before the guard flips.
+    """
+    call_order: list[str] = []
+    _patch_checkout_complete(monkeypatch, call_order=call_order)
+
+    resp = billing_handler.lambda_handler(_checkout_complete_event(), None)
+
+    assert resp["statusCode"] == 200
+    assert call_order == ["settle", "enqueue", "consume"]
 
 
 def test_checkout_complete_route_is_registered(monkeypatch: pytest.MonkeyPatch) -> None:
