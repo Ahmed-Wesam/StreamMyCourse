@@ -29,9 +29,12 @@ prod | dev) ;;
 esac
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+# shellcheck source=scripts/lib/billing_queue_names.sh
+source "$ROOT/scripts/lib/billing_queue_names.sh"
 TEMPLATE_DIR="$ROOT/infrastructure/templates"
 EDGE_DIR="$ROOT/infrastructure/lambda/billing_edge"
 FULFILL_DIR="$ROOT/infrastructure/lambda/billing_fulfillment"
+REDRIVE_DIR="$ROOT/infrastructure/lambda/billing_redrive"
 
 PAYMENTS_STACK="StreamMyCourse-Payments-${ENV}"
 DSQL_ENDPOINT_PARAM="${DSQL_ENDPOINT:-}"
@@ -74,11 +77,14 @@ _resolve_billing_shopper_result_url
 
 EDGE_ZIP="/tmp/billing-edge-${ENV}-$$.zip"
 FULFILL_ZIP="/tmp/billing-fulfillment-${ENV}-$$.zip"
+REDRIVE_ZIP="/tmp/billing-redrive-${ENV}-$$.zip"
 EDGE_BUILD="/tmp/billing-edge-build-${ENV}-$$"
 FULFILL_BUILD="/tmp/billing-fulfillment-build-${ENV}-$$"
+REDRIVE_BUILD="/tmp/billing-redrive-build-${ENV}-$$"
 EDGE_KEY="billing-edge-${ENV}-${SUFFIX}.zip"
 FULFILL_KEY="billing-fulfillment-${ENV}-${SUFFIX}.zip"
-trap 'rm -f "$EDGE_ZIP" "$FULFILL_ZIP"; rm -rf "$EDGE_BUILD" "$FULFILL_BUILD"' EXIT
+REDRIVE_KEY="billing-redrive-${ENV}-${SUFFIX}.zip"
+trap 'rm -f "$EDGE_ZIP" "$FULFILL_ZIP" "$REDRIVE_ZIP"; rm -rf "$EDGE_BUILD" "$FULFILL_BUILD" "$REDRIVE_BUILD"' EXIT
 
 [[ -d "$EDGE_DIR" ]] || {
   echo "Missing billing edge Lambda: $EDGE_DIR" >&2
@@ -86,6 +92,10 @@ trap 'rm -f "$EDGE_ZIP" "$FULFILL_ZIP"; rm -rf "$EDGE_BUILD" "$FULFILL_BUILD"' E
 }
 [[ -f "${FULFILL_DIR}/worker.py" ]] || {
   echo "Missing billing fulfillment Lambda: ${FULFILL_DIR}/worker.py" >&2
+  exit 1
+}
+[[ -f "${REDRIVE_DIR}/redrive_handler.py" ]] || {
+  echo "Missing billing DLQ redrive Lambda: ${REDRIVE_DIR}/redrive_handler.py" >&2
   exit 1
 }
 
@@ -187,10 +197,22 @@ fi
 
 _zip_dir_recursive "$FULFILL_BUILD" "$FULFILL_ZIP"
 
+# The redrive Lambda is pure stdlib + boto3 (no vendored deps), so the build is
+# just the package files.
+rm -rf "$REDRIVE_BUILD"
+mkdir -p "$REDRIVE_BUILD"
+( cd "$REDRIVE_DIR" && \
+  find . -type f ! -path './_vendor/*' ! -path '*/__pycache__/*' ! -name '*.pyc' -print0 \
+    | xargs -0 -I{} cp --parents '{}' "$REDRIVE_BUILD" )
+
+_zip_dir_recursive "$REDRIVE_BUILD" "$REDRIVE_ZIP"
+
 echo "Uploading billing edge s3://${ARTIFACT_BUCKET}/${EDGE_KEY}"
 aws s3 cp "$EDGE_ZIP" "s3://${ARTIFACT_BUCKET}/${EDGE_KEY}" --region "$REGION"
 echo "Uploading billing fulfillment s3://${ARTIFACT_BUCKET}/${FULFILL_KEY}"
 aws s3 cp "$FULFILL_ZIP" "s3://${ARTIFACT_BUCKET}/${FULFILL_KEY}" --region "$REGION"
+echo "Uploading billing DLQ redrive s3://${ARTIFACT_BUCKET}/${REDRIVE_KEY}"
+aws s3 cp "$REDRIVE_ZIP" "s3://${ARTIFACT_BUCKET}/${REDRIVE_KEY}" --region "$REGION"
 
 PAYMENT_PROVIDER="${PAYMENT_PROVIDER:-bank_al_etihad}"
 BANK_ALETIHAD_SECRET_ARN="${BANK_ALETIHAD_SECRET_ARN:-}"
@@ -244,7 +266,9 @@ _ensure_payments_stack_deployable() {
     esac
   fi
   if ! aws cloudformation describe-stacks --stack-name "$PAYMENTS_STACK" --region "$REGION" &>/dev/null; then
-    for q in "StreamMyCourse-BillingFulfillment-DLQ-${ENV}" "StreamMyCourse-BillingFulfillment-${ENV}"; do
+    # Orphan queues left by a deleted stack, named exactly as the template does:
+    #   StreamMyCourse-BillingFulfillment-DLQ-${ENV}, StreamMyCourse-BillingFulfillment-${ENV}
+    for q in "$(billing_fulfillment_dlq_queue_name "$ENV")" "$(billing_fulfillment_queue_name "$ENV")"; do
       local url=""
       url="$(aws sqs get-queue-url --queue-name "$q" --region "$REGION" --output text 2>/dev/null || true)"
       if [[ -n "${url}" && "${url}" != "None" ]]; then
@@ -279,6 +303,7 @@ aws cloudformation deploy \
   "LambdaCodeS3Bucket=${ARTIFACT_BUCKET}" \
   "BillingEdgeCodeS3Key=${EDGE_KEY}" \
   "BillingFulfillmentCodeS3Key=${FULFILL_KEY}" \
+  "BillingRedriveCodeS3Key=${REDRIVE_KEY}" \
   "DsqlEndpoint=${DSQL_ENDPOINT_PARAM}" \
   "DsqlClusterArn=${DSQL_CLUSTER_ARN_PARAM}" \
   "PaymentProvider=${PAYMENT_PROVIDER}" \

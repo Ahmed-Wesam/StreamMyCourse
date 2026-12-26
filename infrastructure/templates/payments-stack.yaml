@@ -20,6 +20,10 @@ Parameters:
     Type: String
     Description: S3 key for the billing fulfillment Lambda deployment package
 
+  BillingRedriveCodeS3Key:
+    Type: String
+    Description: S3 key for the billing DLQ redrive Lambda deployment package
+
   DsqlEndpoint:
     Type: String
     Default: ''
@@ -302,6 +306,20 @@ Resources:
                 Action:
                   - dsql:DbConnect
                 Resource: !Ref DsqlClusterArn
+        # Slice 4 publishes UnsettleableEvent for terminal/alert records. Without
+        # this grant the metric is silently absent and the alarm can never fire.
+        # The namespace condition keeps the role inside the billing namespace.
+        - PolicyName: CloudWatchBillingFulfillmentMetrics
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action:
+                  - cloudwatch:PutMetricData
+                Resource: '*'
+                Condition:
+                  StringEquals:
+                    cloudwatch:namespace: StreamMyCourse/BillingFulfillment
       Tags:
         - Key: Project
           Value: StreamMyCourse
@@ -344,6 +362,35 @@ Resources:
         - Name: QueueName
           Value: !GetAtt BillingFulfillmentDlq.QueueName
       Statistic: Maximum
+      Period: 300
+      EvaluationPeriods: 1
+      Threshold: 0
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: notBreaching
+      AlarmActions:
+        - !Ref BillingFulfillmentAlertTopic
+      Tags:
+        - Key: Project
+          Value: StreamMyCourse
+        - Key: Environment
+          Value: !Ref Environment
+
+  # Slice 4 classifies each failure; "alert" means the event parsed but its
+  # target row is gone, so a charged purchase may have lost its record. This is
+  # the money alarm the DLQ alarm cannot be (the DLQ also catches transient
+  # retries and duplicate charges that a human must refund).
+  BillingFulfillmentUnsettleableAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub 'StreamMyCourse-BillingFulfillment-Unsettleable-${Environment}'
+      AlarmDescription: >-
+        Billing fulfillment recorded an UnsettleableEvent with Class=alert (event parsed, purchase row missing)
+      Namespace: StreamMyCourse/BillingFulfillment
+      MetricName: UnsettleableEvent
+      Dimensions:
+        - Name: Class
+          Value: alert
+      Statistic: Sum
       Period: 300
       EvaluationPeriods: 1
       Threshold: 0
@@ -410,6 +457,114 @@ Resources:
       Action: lambda:InvokeFunction
       Principal: events.amazonaws.com
       SourceArn: !GetAtt BillingFulfillmentScheduleRule.Arn
+
+  # --- Slice 3: DLQ redrive -------------------------------------------------
+  # A DLQ that only alarms leaves verified payments unapplied until a human
+  # acts. The hourly rule asks SQS to move the DLQ back to the main queue; the
+  # main queue's RedrivePolicy above is what makes that move legal. Safe because
+  # the worker deletes terminal/alert messages instead of retrying them.
+
+  BillingRedriveRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub 'StreamMyCourse-BillingRedriveRole-${Environment}'
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: lambda.amazonaws.com
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: CloudWatchLogs
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action:
+                  - logs:CreateLogGroup
+                  - logs:CreateLogStream
+                  - logs:PutLogEvents
+                Resource: !Sub 'arn:aws:logs:${AWS::Region}:${AWS::AccountId}:log-group:/aws/lambda/StreamMyCourse-BillingRedrive-${Environment}:*'
+        # AWS documents these four DLQ grants as the minimum to start a redrive
+        # (SQS Developer Guide: "Configuring queue permissions for dead-letter
+        # queue redrive"). StartMessageMoveTask alone fails with AccessDenied.
+        - PolicyName: SqsDlqRedrive
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action:
+                  - sqs:StartMessageMoveTask
+                  - sqs:ReceiveMessage
+                  - sqs:DeleteMessage
+                  - sqs:GetQueueAttributes
+                Resource: !GetAtt BillingFulfillmentDlq.Arn
+              - Effect: Allow
+                Action:
+                  - sqs:SendMessage
+                Resource: !GetAtt BillingFulfillmentQueue.Arn
+        - PolicyName: CloudWatchBillingFulfillmentMetrics
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action:
+                  - cloudwatch:PutMetricData
+                Resource: '*'
+                Condition:
+                  StringEquals:
+                    cloudwatch:namespace: StreamMyCourse/BillingFulfillment
+      Tags:
+        - Key: Project
+          Value: StreamMyCourse
+        - Key: Environment
+          Value: !Ref Environment
+
+  BillingRedrive:
+    Type: AWS::Lambda::Function
+    Properties:
+      FunctionName: !Sub 'StreamMyCourse-BillingRedrive-${Environment}'
+      Runtime: python3.11
+      Handler: redrive_handler.lambda_handler
+      Timeout: 30
+      MemorySize: 256
+      Role: !GetAtt BillingRedriveRole.Arn
+      Code:
+        S3Bucket: !Ref LambdaCodeS3Bucket
+        S3Key: !Ref BillingRedriveCodeS3Key
+      Environment:
+        Variables:
+          DEPLOYMENT_ENVIRONMENT: !Ref Environment
+          DLQ_QUEUE_ARN: !GetAtt BillingFulfillmentDlq.Arn
+          DLQ_QUEUE_URL: !Ref BillingFulfillmentDlq
+          FULFILLMENT_QUEUE_ARN: !GetAtt BillingFulfillmentQueue.Arn
+          LOG_LEVEL: INFO
+      Tags:
+        - Key: Project
+          Value: StreamMyCourse
+        - Key: Environment
+          Value: !Ref Environment
+
+  BillingRedriveScheduleRule:
+    Type: AWS::Events::Rule
+    Properties:
+      Name: !Sub 'StreamMyCourse-BillingRedrive-${Environment}-Schedule'
+      Description: >-
+        Move billing fulfillment DLQ messages back to the main queue once an hour. One SQS move task per source queue, so a second wake-up is a no-op.
+      ScheduleExpression: rate(1 hour)
+      State: ENABLED
+      Targets:
+        - Id: BillingRedriveTarget
+          Arn: !GetAtt BillingRedrive.Arn
+
+  BillingRedriveSchedulePermission:
+    Type: AWS::Lambda::Permission
+    Properties:
+      FunctionName: !Ref BillingRedrive
+      Action: lambda:InvokeFunction
+      Principal: events.amazonaws.com
+      SourceArn: !GetAtt BillingRedriveScheduleRule.Arn
 
 Outputs:
   BillingEdgeLambdaArn:

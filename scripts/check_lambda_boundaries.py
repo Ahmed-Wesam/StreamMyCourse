@@ -20,6 +20,9 @@ VIDEO_PROVIDER_EDGE_GLOB = os.path.join(
 BILLING_FULFILLMENT_GLOB = os.path.join(
     ROOT, "infrastructure", "lambda", "billing_fulfillment", "**", "*.py"
 )
+BILLING_REDRIVE_GLOB = os.path.join(
+    ROOT, "infrastructure", "lambda", "billing_redrive", "**", "*.py"
+)
 TRANSACTIONAL_MAIL_GLOB = os.path.join(
     ROOT, "infrastructure", "lambda", "transactional_mail", "**", "*.py"
 )
@@ -80,12 +83,21 @@ _BILLING_FULFILLMENT_BOTO3_ALLOWED = frozenset(
     {
         _p("infrastructure/lambda/billing_fulfillment/fulfillment_repo.py"),
         _p("infrastructure/lambda/billing_fulfillment/sqs_scheduled_poll.py"),
+        # Lambda adapter: publishes the UnsettleableEvent metric for terminal/alert records.
+        _p("infrastructure/lambda/billing_fulfillment/worker.py"),
     }
 )
 
 _BILLING_FULFILLMENT_PSYCOPG2_ALLOWED = frozenset(
     {
         _p("infrastructure/lambda/billing_fulfillment/fulfillment_repo.py"),
+    }
+)
+
+# Slice 3 DLQ redrive: boto3 only in the SQS adapter; the handler stays SDK-free.
+_BILLING_REDRIVE_BOTO3_ALLOWED = frozenset(
+    {
+        _p("infrastructure/lambda/billing_redrive/queue_mover.py"),
     }
 )
 
@@ -147,6 +159,8 @@ def _lambda_package(rel: str) -> str:
         return "billing_edge"
     if rel.startswith("infrastructure/lambda/billing_fulfillment/"):
         return "billing_fulfillment"
+    if rel.startswith("infrastructure/lambda/billing_redrive/"):
+        return "billing_redrive"
     if rel.startswith("infrastructure/lambda/video_provider_edge/"):
         return "video_provider_edge"
     if rel.startswith("infrastructure/lambda/transactional_mail/"):
@@ -316,6 +330,14 @@ def check_file(path: str) -> List[Violation]:
                 rel, norm, roots, _AURORA_DSQL_ALLOWED, "billing_fulfillment"
             )
         )
+    elif package == "billing_redrive":
+        violations.extend(
+            _check_boto3(rel, norm, roots, _BILLING_REDRIVE_BOTO3_ALLOWED, "billing_redrive")
+        )
+        violations.extend(
+            _check_psycopg2(rel, norm, roots, frozenset(), "billing_redrive")
+        )
+        violations.extend(_check_catalog_http(rel, norm, roots))
     elif package == "video_provider_edge":
         violations.extend(
             _check_boto3(rel, norm, roots, _VIDEO_PROVIDER_EDGE_BOTO3_ALLOWED, "video_provider_edge")
@@ -402,6 +424,7 @@ def main() -> int:
             + glob.glob(COGNITO_SYNC_GLOB, recursive=True)
             +             glob.glob(BILLING_EDGE_GLOB, recursive=True)
             + glob.glob(BILLING_FULFILLMENT_GLOB, recursive=True)
+            + glob.glob(BILLING_REDRIVE_GLOB, recursive=True)
             + glob.glob(VIDEO_PROVIDER_EDGE_GLOB, recursive=True)
             + glob.glob(TRANSACTIONAL_MAIL_GLOB, recursive=True)
         )

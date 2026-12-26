@@ -9,17 +9,69 @@ import logging
 import os
 from typing import Any, Dict, List
 
+import boto3
+
 from domain_events import BillingDomainEvent
 from fulfillment_config import FulfillmentConfig, load_fulfillment_config
 from fulfillment_repo import get_cached_repository
-from service import FulfillmentRepository, process_domain_event
+from service import (
+    ENVIRONMENT_MISMATCH_PREFIX,
+    FAILURE_RETRY,
+    FulfillmentRepository,
+    classify_failure,
+    process_domain_event,
+)
 from sqs_scheduled_poll import run_scheduled_polls, should_poll_queue
 
 logger = logging.getLogger(__name__)
 logger.setLevel(os.environ.get("LOG_LEVEL", "INFO").upper())
 
+METRIC_NAMESPACE = "StreamMyCourse/BillingFulfillment"
+UNSETTLEABLE_METRIC = "UnsettleableEvent"
+
 _config_loader = load_fulfillment_config
 _repo_factory = get_cached_repository
+
+_cloudwatch: Any = None
+
+
+def _cloudwatch_client() -> Any:
+    """Create the CloudWatch client on first use.
+
+    Importing this module must not need AWS_REGION or credentials, and a metrics
+    outage must never decide a message's fate — see ``_emit_unsettleable_metric``.
+    """
+    global _cloudwatch
+    if _cloudwatch is None:
+        region = (
+            os.environ.get("AWS_REGION") or os.environ.get("AWS_DEFAULT_REGION") or "eu-west-1"
+        )
+        _cloudwatch = boto3.client("cloudwatch", region_name=region)
+    return _cloudwatch
+
+
+def _emit_unsettleable_metric(failure_class: str) -> None:
+    """Publish one ``UnsettleableEvent`` count so the alarm can key on the class."""
+    try:
+        _cloudwatch_client().put_metric_data(
+            Namespace=METRIC_NAMESPACE,
+            MetricData=[
+                {
+                    "MetricName": UNSETTLEABLE_METRIC,
+                    "Dimensions": [{"Name": "Class", "Value": failure_class}],
+                    "Unit": "Count",
+                    "Value": 1,
+                }
+            ],
+        )
+    except Exception:
+        logger.warning(
+            "billing_fulfillment metric_publish_failed namespace=%s metric=%s class=%s",
+            METRIC_NAMESPACE,
+            UNSETTLEABLE_METRIC,
+            failure_class,
+            exc_info=True,
+        )
 
 
 def _parse_record_body(body: str) -> BillingDomainEvent:
@@ -43,7 +95,7 @@ def process_sqs_record(
     result = process_domain_event(event, config, repo)
     if result.skipped_environment:
         raise ValueError(
-            f"billing fulfillment environment mismatch: message={event.environment!r} "
+            f"{ENVIRONMENT_MISMATCH_PREFIX}: message={event.environment!r} "
             f"deployment={config.deployment_environment!r}"
         )
     logger.info(
@@ -86,13 +138,28 @@ def _process_records(
         message_id = str(record.get("messageId") or "")
         try:
             process_sqs_record(record, config=config, repo=repo)
-        except Exception:
-            logger.exception(
-                "billing_fulfillment failed message_id=%s",
+        except Exception as exc:
+            failure_class = classify_failure(exc)
+            if failure_class == FAILURE_RETRY:
+                logger.exception(
+                    "billing_fulfillment failed message_id=%s",
+                    message_id,
+                )
+                if message_id:
+                    failures.append({"itemIdentifier": message_id})
+                continue
+            # Terminal/alert: omitting the message from batchItemFailures makes the
+            # scheduled-poll path delete it once, so it stops redelivering (and,
+            # once the DLQ redrive lands, stops looping). Alerts are logged at
+            # ERROR because a charged purchase may have lost its row.
+            logger.error(
+                "billing_fulfillment unsettleable_event class=%s message_id=%s error=%s",
+                failure_class,
                 message_id,
+                exc,
+                exc_info=True,
             )
-            if message_id:
-                failures.append({"itemIdentifier": message_id})
+            _emit_unsettleable_metric(failure_class)
     return failures
 
 

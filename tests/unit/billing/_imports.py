@@ -68,6 +68,35 @@ def _register_db_tx_for_fulfillment() -> None:
     sys.modules["db_tx"] = mod
 
 
+_BILLING_REDRIVE_DIR = (
+    Path(__file__).resolve().parents[3]
+    / "infrastructure"
+    / "lambda"
+    / "billing_redrive"
+)
+
+_REDRIVE_PATH = str(_BILLING_REDRIVE_DIR)
+if _BILLING_REDRIVE_DIR.is_dir() and _REDRIVE_PATH not in sys.path:
+    sys.path.insert(0, _REDRIVE_PATH)
+
+
+def _load_redrive_module(name: str, filename: str) -> ModuleType:
+    if name in sys.modules:
+        return sys.modules[name]
+    path = _BILLING_REDRIVE_DIR / filename
+    if not path.is_file():
+        raise ImportError(
+            f"billing_redrive module not found at {path} (implement in the Green slice)"
+        )
+    spec = importlib.util.spec_from_file_location(name, path)
+    if spec is None or spec.loader is None:
+        raise ImportError(f"cannot load {name} from {path}")
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules[name] = mod
+    spec.loader.exec_module(mod)
+    return mod
+
+
 def _load_fulfillment_module(name: str, filename: str) -> ModuleType:
     if name in sys.modules:
         return sys.modules[name]
@@ -100,3 +129,8 @@ if _BILLING_FULFILL_DIR.is_dir():
     )
 else:
     billing_fulfillment_worker = None  # type: ignore[assignment]
+
+if _BILLING_REDRIVE_DIR.is_dir():
+    billing_redrive_handler = _load_redrive_module("billing_redrive_handler", "redrive_handler.py")
+else:
+    billing_redrive_handler = None  # type: ignore[assignment]
