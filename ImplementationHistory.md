@@ -6,6 +6,15 @@
 
 ---
 
+## 2026-12-26 — Fix the billing flaws a webhook does not fix
+
+Follow-up to the entry below. Three flaws were left open there; two had been mislabelled "deferred to webhooks" when a webhook does not fix them. Plan: [`plans/billing-webhook-independent-fixes.md`](plans/billing-webhook-independent-fixes.md).
+
+- **Enqueue before consume.** `checkout-complete` now runs verify → **settle → enqueue → consume** ([`handler.py`](infrastructure/lambda/billing_edge/handler.py) `_settle_enqueue_and_consume`). A failed SQS send previously left the binding consumed, so the shopper's retry got `409` and only an operator could replay the event from CloudWatch. Now the binding is still unconsumed and the browser retry finishes the purchase. `settle` deliberately stays **before** the enqueue: it is the `409 already_completed` guard, and enqueueing first would let two tabs both enqueue a fulfillment event. A losing consume claim enqueues a duplicate that the worker collapses via `UNIQUE (provider, provider_event_id)`.
+- **Catalog deploys before the edge.** [`scripts/deploy-backend.sh`](scripts/deploy-backend.sh) ran the pre-API `deploy-payments.sh` (which ships the **edge** code) before `_deploy_api_stack "phase A"` (the **catalog**). Since `43a2653` the edge reads a `bindings` list the old catalog does not return, so every completion failed with a hard `503` during that window. Ordering is now catalog → payments → a second API pass that wires `BillingEdgeLambdaArn`; the existing "override all three to skip the payments redeploy" escape hatch is preserved. [`get_checkout_bindings_for_user`](infrastructure/lambda/catalog/services/purchases/repo.py) also returns the legacy `checkoutJwk` mirror so an old edge survives one catalog-first cycle.
+- **A double charge alerts as money.** A paid-uniqueness violation (`uq_purchases_one_paid_course_per_user_course_env` / `uq_purchases_one_paid_bundle_per_user_env`) used to classify `retry`, burn three receives, and join the generic DLQ alarm. `classify_failure` now returns **`money`** for it: the message is deleted once and publishes `StreamMyCourse/BillingFulfillment` / **`DoubleChargeDetected`**, with `BillingDoubleChargeAlarm` on the alert topic. Detection is by constraint-name substring because `service.py` must not import psycopg2; an unrelated integrity error (foreign key) still `retry`s, pinned by a test.
+- **Remaining open flaw:** only **#4** — no merchant reference on the charge. The acquirer drops those capture-context fields, so it cannot be fixed in code; it is an open bank-support question recorded in ADR-0018 and the runbook.
+
 ## 2026-12-26 — Close the charged-but-no-access gaps webhooks will not fix
 
 Architecture review found six paths where a student can be charged with no access (or keep access after a refund). Four are orthogonal to the completion mechanism, so they were fixed first; the webhook-vs-browser decision is deferred with written criteria. Plan: [`plans/billing-charged-no-access-hardening.md`](plans/billing-charged-no-access-hardening.md).

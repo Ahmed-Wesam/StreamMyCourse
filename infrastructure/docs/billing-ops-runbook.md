@@ -176,6 +176,58 @@ ORDER BY updated_at DESC;
 
 ---
 
+## Double charge (`DoubleChargeDetected`)
+
+**What it means.** Two paid rows for one user and one product, which is why a
+paid-uniqueness index rejected the second one
+(`uq_purchases_one_paid_course_per_user_course_env` /
+`uq_purchases_one_paid_bundle_per_user_env`). In practice this is a shopper who
+completed checkout twice — two tabs, or a retry that went through in the bank
+form after the first one had already been charged.
+
+**Access is already granted.** The first `paid` row is what the catalog reads, so
+the student is not blocked. Nothing is broken for them; the only open item is the
+**second charge**.
+
+**What the worker did.** It classified the violation as `money`, logged
+`billing_fulfillment double_charge_detected` (with `purchase_id`,
+`provider_event_id`, and `refund_required=true`) at ERROR, published one
+`StreamMyCourse/BillingFulfillment` / `DoubleChargeDetected` count, and deleted the
+message **once** — it is never retried and never reaches the DLQ, because retrying
+cannot succeed and the DLQ alarm is for infrastructure noise.
+
+**What the operator does:**
+
+1. Read the ERROR line and note `purchase_id` and `provider_event_id`
+   (`bank_al_etihad:{tranRef}:paid` — the `tranRef` is what the bank portal shows).
+2. Confirm both rows in DSQL — exactly one should be `paid`, and the rejected one
+   never landed, so also confirm the second capture in the bank portal:
+
+   ```sql
+   SELECT id, status, provider_tran_ref, amount_minor, currency, created_at
+   FROM app.purchases
+   WHERE user_sub = '<user_sub>'
+     AND product_type = '<course|bundle>'
+     AND environment = 'prod'
+   ORDER BY created_at DESC;
+   ```
+
+3. **Refund the second charge in the Payments+ back office** (find it by
+   `tranRef` + amount + timestamp). Access stays with the first paid row, so
+   **do not** revoke it.
+4. Record the refund reference and the operator name wherever refunds are tracked.
+
+Do **not** redrive the message: the purchase is already settled, and a redrive
+would only re-violate the same index.
+
+**Alarm:** `StreamMyCourse-BillingFulfillment-DoubleCharge-{env}` — Sum of
+`DoubleChargeDetected` > 0 over 5 minutes, on the shared
+`StreamMyCourse-BillingFulfillment-Alerts-{env}` topic. It is separate from
+`StreamMyCourse-BillingFulfillment-Unsettleable-{env}` (a missing purchase row) and
+from the DLQ alarm (transient failures), so each alert has exactly one meaning.
+
+---
+
 ## Troubleshooting
 
 | Symptom | Cause | Fix |
@@ -184,7 +236,7 @@ ORDER BY updated_at DESC;
 | **503 `billing_unconfigured`** on `checkout-complete` | The purchase has no usable binding (none persisted, or its JWK is unusable), or the row has no amount/currency | Verify migrations **0006** and **0007** are applied and that `checkout-session` logged `checkout_session_created` (with `checkout_jti=`) for this purchase. |
 | **400 `invalid_result_token`** | Signature, `exp`, `iss`, amount, currency, or token shape failed. All rejections look identical by design so the token leaks nothing. | Confirm the token came from the **same** checkout (a token from purchase A never verifies against B), that the purchase amount/currency match the price, and that the browser clock is not far ahead. `checkout_complete_invalid_token` in the logs marks the attempt. |
 | **409 `already_completed`** | The binding was already consumed — a replay, a double submit, or a lost race | Expected on retry. The purchase is already settled server-side; `/billing/result` shows the real state. Do not try to force a second completion. |
-| **500 `enqueue_failed`** | Verification succeeded and the binding was consumed, but the SQS send failed | **Not retryable from the browser** (a retry reports 409). Replay the event from the `checkout_complete_enqueue_failed` log line, which carries `event_type` and `provider_event_id`. |
+| **500 `enqueue_failed`** | Verification and settle succeeded, the **SQS send failed**, and the binding was deliberately left unconsumed | **Retryable from the browser** — the shopper's retry re-verifies and completes the purchase. If the browser is gone, replay the event from the `checkout_complete_enqueue_failed` log line (`event_type`, `provider_event_id`). A retry after a *successful* enqueue is harmless: the duplicate carries the same `provider_event_id` and the worker collapses it. |
 | **Checkout returns 200 but no session** | The wrapper answers **HTTP 200 even on errors**, with `{"code":1,...}` in the body | Branch on `code`, never on HTTP status. The adapter already raises `BillingUnconfiguredError` when `code is not None and code != 0`. |
 | **409 `already_owned`** / **409 `checkout_in_progress`** | Student already owns the product, or a pending checkout row exists | Expected precheck outcomes; the second clears once the first row settles or expires. |
 | **Purchase stuck `pending`** | Shopper closed the tab before `checkout-complete` | No push reconciliation at launch. Confirm the payment in the bank's back office, then settle manually or ask the student to retry — the old binding stays unconsumed. |
@@ -281,18 +333,20 @@ aws lambda get-function-configuration \
 | Redrive Lambda | `StreamMyCourse-BillingRedrive-{env}` (hourly) |
 | DLQ alarm | `StreamMyCourse-BillingFulfillment-DLQ-{env}-Visible` |
 | Unsettleable alarm | `StreamMyCourse-BillingFulfillment-Unsettleable-{env}` |
+| Double-charge alarm | `StreamMyCourse-BillingFulfillment-DoubleCharge-{env}` |
 | SNS (DLQ + edge errors) | `StreamMyCourse-BillingFulfillment-Alerts-{env}` |
 
 **Alarms:**
 
 - `ApproximateNumberOfMessagesVisible` on the DLQ **> 0** (5-minute period) -> SNS topic shared with the billing edge error alarm.
 - `StreamMyCourse/BillingFulfillment` / `UnsettleableEvent` with dimension `Class=alert` **> 0** -> same topic. This one means an event parsed but its purchase row is gone; retrying cannot help, so it is the "money" alarm.
+- `StreamMyCourse/BillingFulfillment` / `DoubleChargeDetected` **> 0** -> same topic. Two paid rows for one user+product; access is already granted and the operator refunds the second charge ([Double charge](#double-charge-doublechargedetected)). These messages are deleted, never DLQ'd.
 
 ### Automatic redrive (hourly)
 
 `StreamMyCourse-BillingRedrive-{env}` runs on an EventBridge `rate(1 hour)` rule and asks SQS to move everything from the DLQ back to the primary queue. `ListMessageMoveTasks` history and `TaskHandle` are in the redrive Lambda logs (`/aws/lambda/StreamMyCourse-BillingRedrive-{env}`).
 
-Why it cannot loop: the worker deletes `terminal`/`alert` messages instead of reporting a batch failure (slice 4), so a poison message is consumed once rather than redelivered. A `retry`-class message is the only thing that goes round again, and only after the next hourly run.
+Why it cannot loop: the worker deletes `terminal`/`alert`/`money` messages instead of reporting a batch failure (slice 4, plus the `money` class), so a poison message is consumed once rather than redelivered. A `retry`-class message is the only thing that goes round again, and only after the next hourly run.
 
 **Stop the redrives instantly:** disable the rule (do not delete the stack).
 
@@ -323,7 +377,7 @@ If a move task is already in flight for that queue, SQS rejects the second one a
 3. **Correlate** — CloudWatch `/aws/lambda/StreamMyCourse-BillingFulfillment-{env}` at message time; DSQL errors, idempotency, bad payload.
 4. **Classify** — transient (redrive after fix) vs poison (fix parser/code first). Events are idempotent on `bank_al_etihad:{tranRef|purchaseId}:{status}`, so a safe redrive collapses duplicates.
 5. **Student impact** — access follows `purchases`, not queue depth; a DLQ backlog means verified payments have not been applied yet.
-6. **Check the money alarm** — if `UnsettleableEvent` / `Class=alert` fired, a charged purchase may have lost its row; reconcile against the bank portal before redriving.
+6. **Check the money alarm** — if `UnsettleableEvent` / `Class=alert` fired, a charged purchase may have lost its row; reconcile against the bank portal before redriving. If `DoubleChargeDetected` fired, the purchase is settled and the second charge needs a refund — do not redrive (see [Double charge](#double-charge-doublechargedetected)).
 
 Optional stack param **`BillingFulfillmentAlertEmail`** subscribes SNS at deploy.
 
@@ -353,7 +407,7 @@ Note that verification failures are **not** Lambda errors: an untrusted token re
 - **Webhooks.** No inbound notification route exists; CyberSource webhooks require **message-level encryption** keys provisioned by the bank, which the merchant does not have. A browser that never returns leaves the purchase `pending`.
 - **`refresh-payment-status`.** Needs CyberSource **REST API keys** (separate from the capture-context key), so `checkout-status` never calls the acquirer.
 - **Refunds and voids.** Not auto-reconciled. The fulfillment worker understands `purchase.revoked`, but **nothing emits it automatically** for Bank al Etihad — a refund in the bank portal does **not** revoke access on its own. Run [`scripts/revoke-purchase.py`](../../scripts/revoke-purchase.py) after every refund (see [Revoking a refunded purchase](#revoking-a-refunded-purchase)); the script refuses without `--confirm` and on a NULL `provider_tran_ref`.
-- **Replay of a lost enqueue.** `500 enqueue_failed` must be replayed by an operator from CloudWatch; the binding is already consumed.
+- **Replay of a lost enqueue.** `500 enqueue_failed` no longer strands the purchase: the binding is left unconsumed, so the shopper's retry completes it. An operator replay from the `checkout_complete_enqueue_failed` log line is only needed when the browser never comes back.
 
 ---
 
